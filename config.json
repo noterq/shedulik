@@ -1,0 +1,16 @@
+{
+  "admins": [],
+  "bound": {
+    "chat": -1004418836853,
+    "thread": 26397
+  },
+  "morning": {
+    "enabled": true,
+    "time": "08:30",
+    "last": "2026-12-08"
+  },
+  "anchor": {
+    "monday": "2026-11-16",
+    "even": true
+  }
+}

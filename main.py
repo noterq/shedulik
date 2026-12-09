@@ -1,0 +1,1019 @@
+import asyncio
+import html
+import json
+import logging
+import os
+import re
+import time
+from datetime import date, datetime, timedelta, timezone
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
+from aiogram.filters import Command, CommandObject
+from aiogram.types import (CallbackQuery, InlineKeyboardButton,
+                           InlineKeyboardMarkup, Message)
+
+try:
+    from zoneinfo import ZoneInfo
+    TZ = ZoneInfo(os.getenv("TZ_NAME", "Asia/Vladivostok"))
+except Exception:  # на Windows без пакета tzdata
+    TZ = timezone(timedelta(hours=10))  # МСК
+
+TOKEN = os.getenv("BOT_TOKEN")
+
+# «Главные» админы, которым доступно всё всегда (через запятую). Свой ID — команда /myid.
+# Админы группы определяются автоматически, сюда можно вписать дополнительных.
+OWNER_IDS_RAW = os.getenv("ADMIN_IDS", "829970441, 469525066")
+OWNER_IDS = {int(x) for x in OWNER_IDS_RAW.replace(" ", "").split(",") if x.isdigit()}
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+LESSON_MINUTES = 90
+MAX_AHEAD = 3    # сколько недель вперёд листать
+MAX_DAYS = 14    # сколько дней вперёд листать в режиме «день»
+
+DAYS = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"]
+DAYS_SHORT = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+
+
+# ───────────────────────── файлы-хранилища ─────────────────────────
+
+def jload(name: str, default):
+    try:
+        with open(os.path.join(BASE, name), "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return default
+
+
+def jsave(name: str, data) -> None:
+    with open(os.path.join(BASE, name), "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+CANCELS: dict = jload("cancellations.json", {})  # {"2026-11-16|12:20": "причина"}
+EVENTS: dict = jload("events.json", {"next_id": 1, "items": []})
+
+CONFIG: dict = {
+    "admins": [],                       # админы, добавленные вручную через /addadmin
+    "bound": None,                      # {"chat": id, "thread": id|None} — куда слать уведомления
+    "morning": {"enabled": True, "time": "08:00", "last": ""},
+    "anchor": {"monday": "2026-11-16", "even": True},  # меняется командой /setweek
+}
+_loaded = jload("config.json", {})
+for _k, _v in _loaded.items():
+    if isinstance(CONFIG.get(_k), dict) and isinstance(_v, dict):
+        CONFIG[_k].update(_v)
+    else:
+        CONFIG[_k] = _v
+
+
+def save_cancels(): jsave("cancellations.json", CANCELS)
+def save_events(): jsave("events.json", EVENTS)
+def save_config(): jsave("config.json", CONFIG)
+
+
+# ───────────────────────── расписание (schedule.json) ─────────────────────────
+
+L = "Иностранный язык"
+FIZ = "Физкультура"
+OFIB = "Физические основы информационной безопасности"
+BZD = "Безопасность жизнедеятельности"
+HIST = "История России"
+ORG = "Основы российской государственности"
+VVS = "Введение в специальность"
+IT = "Информационные технологии"
+MAT = "Математический анализ"
+ALG = "Алгебра и геометрия"
+LISTS = "Смотрим по спискам"
+
+# Запасное расписание: при первом запуске из него создаётся schedule.json.
+# 0 = Пн ... 5 = Сб
+DEFAULT_SCHEDULE = {
+    "even": {  # знаменатель
+        0: [("10:40", BZD, "208"), ("12:20", HIST, "0214"), ("14:00", HIST, "0436")],
+        1: [("10:40", L, LISTS), ("14:00", ORG, "0436"), ("15:40", FIZ, "")],
+        2: [("10:40", VVS, "0410"), ("12:20", OFIB, "0406"), ("14:00", ORG, "407")],
+        3: [("09:00", IT, "0406"), ("10:30", L, LISTS), ("14:00", MAT, "418"), ("15:40", FIZ, "")],
+        4: [("09:00", MAT, "0317"), ("10:40", IT, "403/8")],
+        5: [("09:00", OFIB, "0406"), ("10:30", ALG, "0414"), ("12:20", ALG, "0302")],
+    },
+    "odd": {  # числитель
+        0: [("09:00", OFIB, "0312"), ("10:40", BZD, "208"), ("12:20", HIST, "0214"), ("14:00", HIST, "0436")],
+        1: [("10:40", L, LISTS), ("14:00", VVS, "0406"), ("15:40", FIZ, "")],
+        2: [("10:40", VVS, "0410"), ("12:20", OFIB, "0406"), ("14:00", ORG, "407")],
+        3: [("10:30", L, LISTS), ("14:00", MAT, "418"), ("15:40", FIZ, "")],
+        4: [("09:00", MAT, "0317"), ("10:40", IT, "403/8"), ("12:10", BZD, "418")],
+        5: [("09:00", OFIB, "0406"), ("10:30", ALG, "0414"), ("12:20", ALG, "0302")],
+    },
+}
+
+SCHEDULE: dict = {}
+
+
+def read_schedule_file() -> dict:
+    """Читает schedule.json. Формат: {"even": {"0": [["10:40", "Название", "аудитория"], ...]}, "odd": {...}}"""
+    path = os.path.join(BASE, "schedule.json")
+    if not os.path.exists(path):
+        raw = {k: {str(d): [list(x) for x in v] for d, v in days.items()}
+               for k, days in DEFAULT_SCHEDULE.items()}
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(raw, f, ensure_ascii=False, indent=1)
+        return DEFAULT_SCHEDULE
+    with open(path, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+    result = {}
+    for key in ("even", "odd"):
+        result[key] = {}
+        for d, lessons in raw[key].items():
+            day = int(d)
+            if not 0 <= day <= 6:
+                raise ValueError(f"день недели должен быть 0..6, а не {d}")
+            items = []
+            for entry in lessons:
+                t, name, *rest = entry
+                datetime.strptime(t, "%H:%M")  # проверка формата времени
+                items.append((t, name, rest[0] if rest else ""))
+            result[key][day] = sorted(items, key=lambda x: x[0])
+    return result
+
+
+def load_schedule() -> None:
+    try:
+        data = read_schedule_file()
+    except Exception as e:
+        logging.error("schedule.json: %s — использую встроенное расписание", e)
+        data = DEFAULT_SCHEDULE
+    SCHEDULE.clear()
+    SCHEDULE.update(data)
+
+
+load_schedule()
+
+
+# ───────────────────────── четность недели ─────────────────────────
+
+def monday_of(d: date) -> date:
+    return d - timedelta(days=d.weekday())
+
+
+def is_even_week(d: date) -> bool:
+    anchor = date.fromisoformat(CONFIG["anchor"]["monday"])
+    weeks = (monday_of(d) - anchor).days // 7
+    return (weeks % 2 == 0) == CONFIG["anchor"]["even"]
+
+
+def week_key(d: date) -> str:
+    return "even" if is_even_week(d) else "odd"
+
+
+def week_title(d: date) -> str:
+    return "чётная (знаменатель)" if is_even_week(d) else "нечётная (числитель)"
+
+
+# ───────────────────────── пары, отмены, события ─────────────────────────
+
+def lessons_on(d: date):
+    """Список (start_dt, end_dt, name, room) на дату."""
+    out = []
+    for t, name, room in SCHEDULE[week_key(d)].get(d.weekday(), []):
+        h, m = map(int, t.split(":"))
+        start = datetime(d.year, d.month, d.day, h, m, tzinfo=TZ)
+        out.append((start, start + timedelta(minutes=LESSON_MINUTES), name, room))
+    return out
+
+
+def ckey(start: datetime) -> str:
+    return f"{start:%Y-%m-%d}|{start:%H:%M}"
+
+
+def cancel_reason(start: datetime):
+    """None — пара идёт; строка (может быть пустой) — пара отменена."""
+    return CANCELS.get(ckey(start))
+
+
+def fmt(start, name, room) -> str:
+    room_part = f" · {room}" if room else ""
+    return f"{start:%H:%M} {name}{room_part}"
+
+
+def line(item, mark: str = "") -> str:
+    s, e, n, r = item
+    text = html.escape(fmt(s, n, r))
+    reason = cancel_reason(s)
+    if reason is not None:
+        tail = f" — <i>{html.escape(reason)}</i>" if reason else " — <i>отменена</i>"
+        return f"❌ <s>{text}</s>{tail}"
+    return f"{mark + ' ' if mark else ''}{text}"
+
+
+def events_on(d: date) -> list:
+    items = [e for e in EVENTS["items"] if e["date"] == d.isoformat()]
+    return sorted(items, key=lambda e: (e["time"] or "99:99", e["id"]))
+
+
+def event_line(e: dict) -> str:
+    if e["kind"] == "deadline":
+        t = f"{e['time']} " if e["time"] else ""
+        return f"‼️ <b>{t}{html.escape(e['text'])}</b>"
+    return f"📝 {html.escape(e['text'])}"
+
+
+def add_event(kind: str, d: date, tm: str, text: str) -> int:
+    eid = EVENTS["next_id"]
+    EVENTS["next_id"] += 1
+    EVENTS["items"].append({"id": eid, "date": d.isoformat(), "time": tm,
+                            "kind": kind, "text": text})
+    save_events()
+    return eid
+
+
+_last_prune = None
+
+
+def prune_events(today: date) -> None:
+    global _last_prune
+    if _last_prune == today:
+        return
+    _last_prune = today
+    limit = (today - timedelta(days=7)).isoformat()
+    before = len(EVENTS["items"])
+    EVENTS["items"] = [e for e in EVENTS["items"] if e["date"] >= limit]
+    if len(EVENTS["items"]) != before:
+        save_events()
+
+
+def day_label(d: date, today: date) -> str:
+    delta = (d - today).days
+    if delta == 0:
+        return "Сегодня"
+    if delta == 1:
+        return "Завтра"
+    if delta == 2:
+        return "Послезавтра"
+    return DAYS[d.weekday()]
+
+
+# ───────────────────────── тексты ─────────────────────────
+
+def build_now(now: datetime) -> str:
+    today = now.date()
+    lessons = lessons_on(today)
+    active = [x for x in lessons if cancel_reason(x[0]) is None]
+    lines = [f"🕒 <b>{DAYS[today.weekday()]} {now:%d.%m.%Y, %H:%M}</b>",
+             f"Неделя: {week_title(today)}", ""]
+
+    current = next((x for x in active if x[0] <= now < x[1]), None)
+    upcoming = next((x for x in active if x[0] > now), None)
+
+    if not lessons:
+        lines.append("Сегодня пар нет 🎉")
+    else:
+        if current:
+            lines.append(f"▶️ <b>Сейчас:</b> {html.escape(fmt(current[0], current[2], current[3]))}"
+                         f" (до {current[1]:%H:%M})")
+        elif upcoming:
+            lines.append("▶️ <b>Сейчас:</b> пары нет")
+        elif not active:
+            lines.append("🎉 Сегодня все пары отменены")
+        else:
+            lines.append("✅ Пары на сегодня закончились")
+
+        if upcoming:
+            lines.append(f"⏭ <b>Дальше:</b> {html.escape(fmt(upcoming[0], upcoming[2], upcoming[3]))}")
+
+        lines += ["", "📋 <b>Сегодня:</b>"]
+        for item in lessons:
+            mark = "▶️" if item == current else ("✔️" if item[1] <= now else "▫️")
+            lines.append(line(item, mark))
+
+    ev = events_on(today)
+    if ev:
+        lines += [""] + [event_line(e) for e in ev]
+
+    # Если пар больше нет — показать ближайший учебный день
+    if not upcoming and not current:
+        d = today
+        for _ in range(8):
+            d += timedelta(days=1)
+            nxt = lessons_on(d)
+            if nxt:
+                lines += ["", f"📅 <b>Ближайший день: {DAYS[d.weekday()]} {d:%d.%m}</b> "
+                              f"({week_title(d)})"]
+                for item in nxt:
+                    lines.append(line(item, "▫️"))
+                lines += [event_line(e) for e in events_on(d)]
+                break
+
+    return "\n".join(lines)
+
+
+def build_day(d: date, today: date) -> str:
+    lessons = lessons_on(d)
+    lines = [f"📅 <b>{day_label(d, today)} · {DAYS[d.weekday()]} {d:%d.%m}</b>",
+             f"Неделя: {week_title(d)}", ""]
+    if not lessons:
+        lines.append("Пар нет 🎉")
+    else:
+        for item in lessons:
+            lines.append(line(item, "▫️"))
+    ev = events_on(d)
+    if ev:
+        lines += [""] + [event_line(e) for e in ev]
+    return "\n".join(lines)
+
+
+def build_week(monday: date, today: date, label: str) -> str:
+    sunday = monday + timedelta(days=6)
+    lines = [f"📆 <b>{label}</b>: {monday:%d.%m} – {sunday:%d.%m}",
+             f"Неделя: {week_title(monday)}"]
+    for i in range(7):
+        d = monday + timedelta(days=i)
+        lessons = lessons_on(d)
+        ev = events_on(d)
+        if not lessons and not ev:
+            continue
+        pin = "📍 " if d == today else ""
+        lines += ["", f"{pin}<b>{DAYS[i]} {d:%d.%m}</b>"]
+        for item in lessons:
+            lines.append(line(item))
+        lines += [event_line(e) for e in ev]
+    return "\n".join(lines)
+
+
+def build_morning(today: date):
+    lessons = lessons_on(today)
+    ev = events_on(today)
+    soon = [e for e in EVENTS["items"]
+            if e["kind"] == "deadline"
+            and today < date.fromisoformat(e["date"]) <= today + timedelta(days=3)]
+    if not lessons and not ev and not soon:
+        return None
+
+    lines = [f"☀️ <b>Доброе утро!</b> {DAYS[today.weekday()]} {today:%d.%m}",
+             f"Неделя: {week_title(today)}", ""]
+    if not lessons:
+        lines.append("Сегодня пар нет 🎉")
+    else:
+        active = [x for x in lessons if cancel_reason(x[0]) is None]
+        if not active:
+            lines += ["🎉 Все пары сегодня отменены", ""]
+        for item in lessons:
+            lines.append(line(item, "▫️"))
+    if ev:
+        lines += [""] + [event_line(e) for e in ev]
+    if soon:
+        lines += ["", "⏰ <b>Ближайшие дедлайны:</b>"]
+        for e in sorted(soon, key=lambda e: (e["date"], e["time"] or "")):
+            ed = date.fromisoformat(e["date"])
+            t = f" {e['time']}" if e["time"] else ""
+            lines.append(f"• {ed:%d.%m} ({DAYS_SHORT[ed.weekday()]}){t} — {html.escape(e['text'])}")
+    return "\n".join(lines)
+
+
+def build_list(today: date) -> str:
+    items = sorted([e for e in EVENTS["items"] if e["date"] >= today.isoformat()],
+                   key=lambda e: (e["date"], e["time"] or "99:99", e["id"]))
+    if not items:
+        return "🗂 Заметок и дедлайнов пока нет."
+    lines = ["🗂 <b>Заметки и дедлайны</b>", ""]
+    for e in items:
+        ed = date.fromisoformat(e["date"])
+        icon = "‼️" if e["kind"] == "deadline" else "📝"
+        t = f" {e['time']}" if e["time"] else ""
+        lines.append(f"{icon} {ed:%d.%m} ({DAYS_SHORT[ed.weekday()]}){t} — "
+                     f"{html.escape(e['text'])}  <code>#{e['id']}</code>")
+    text = "\n".join(lines)
+    return text[:3900]
+
+
+# ───────────────────────── клавиатуры ─────────────────────────
+
+def week_label(offset: int) -> str:
+    if offset == 0:
+        return "Эта неделя"
+    if offset == 1:
+        return "Следующая неделя"
+    return f"Через {offset} нед."
+
+
+def keyboard(view=None) -> InlineKeyboardMarkup:
+    """view: None — главный экран; ('w', n) — неделя; ('d', n) — день через n дней от сегодня."""
+    if view is None:
+        rows = [
+            [InlineKeyboardButton(text="📅 Что сейчас?", callback_data="now"),
+             InlineKeyboardButton(text="🌙 Завтра", callback_data="day:1")],
+            [InlineKeyboardButton(text="🗓 Эта неделя", callback_data="w:0"),
+             InlineKeyboardButton(text="➡️ Следующая", callback_data="w:1")],
+        ]
+    elif view[0] == "w":
+        n = view[1]
+        nav = []
+        if n > 0:
+            nav.append(InlineKeyboardButton(text="◀️ Назад", callback_data=f"w:{n - 1}"))
+        if n < MAX_AHEAD:
+            nav.append(InlineKeyboardButton(text="Вперёд ▶️", callback_data=f"w:{n + 1}"))
+        rows = [nav, [InlineKeyboardButton(text="📅 Что сейчас?", callback_data="now"),
+                      InlineKeyboardButton(text="🌙 Завтра", callback_data="day:1")]]
+    else:  # день
+        n = view[1]
+        nav = []
+        if n > 0:
+            prev = "now" if n == 1 else f"day:{n - 1}"
+            nav.append(InlineKeyboardButton(text="◀️ День", callback_data=prev))
+        if n < MAX_DAYS:
+            nav.append(InlineKeyboardButton(text="День ▶️", callback_data=f"day:{n + 1}"))
+        rows = [nav, [InlineKeyboardButton(text="📅 Что сейчас?", callback_data="now"),
+                      InlineKeyboardButton(text="🗓 Неделя", callback_data="w:0")]]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_days_kb() -> InlineKeyboardMarkup:
+    today = datetime.now(TZ).date()
+    buttons = []
+    for i in range(14):
+        d = today + timedelta(days=i)
+        ls = lessons_on(d)
+        if not ls:
+            continue
+        flag = " ❌" if any(cancel_reason(x[0]) is not None for x in ls) else ""
+        buttons.append(InlineKeyboardButton(
+            text=f"{DAYS_SHORT[d.weekday()]} {d:%d.%m}{flag}",
+            callback_data=f"c:d:{d:%Y%m%d}"))
+    rows = [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
+    rows.append([InlineKeyboardButton(text="✖️ Закрыть", callback_data="c:x")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_lessons_kb(d: date) -> InlineKeyboardMarkup:
+    rows = []
+    for s, e, n, r in lessons_on(d):
+        icon = "❌" if cancel_reason(s) is not None else "✅"
+        rows.append([InlineKeyboardButton(
+            text=f"{icon} {s:%H:%M} {n[:30]}",
+            callback_data=f"c:l:{d:%Y%m%d}:{s:%H%M}")])
+    rows.append([InlineKeyboardButton(text="◀️ К дням", callback_data="c:menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+ADMIN_MENU_TEXT = "⚙️ <b>Управление парами</b>\nВыбери день:"
+
+
+def admin_day_text(d: date) -> str:
+    return (f"⚙️ <b>{DAYS[d.weekday()]} {d:%d.%m}</b>\n"
+            "Нажми на пару — отменить (✅). Нажми на отменённую (❌) — вернуть.")
+
+
+# ───────────────────────── вспомогательное для Telegram ─────────────────────────
+
+dp = Dispatcher()
+
+# Ожидание причины: {user_id: {"chat", "thread", "msg", "key", "date"}}
+PENDING: dict = {}
+_ADMIN_CACHE: dict = {}  # chat_id -> (время, set(id))
+
+
+async def retry(coro_func, attempts: int = 3):
+    for i in range(attempts):
+        try:
+            return await coro_func()
+        except (TelegramNetworkError, asyncio.TimeoutError):
+            if i == attempts - 1:
+                raise
+            await asyncio.sleep(1.5)
+
+
+async def safe_edit(message: Message, text: str, markup: InlineKeyboardMarkup):
+    try:
+        await retry(lambda: message.edit_text(
+            text, reply_markup=markup, parse_mode=ParseMode.HTML))
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e):
+            raise
+
+
+async def safe_answer(call: CallbackQuery, text: str = None, alert: bool = False):
+    try:
+        await call.answer(text, show_alert=alert)
+    except (TelegramNetworkError, TelegramBadRequest):
+        pass
+
+
+async def is_admin(bot: Bot, chat, user_id: int) -> bool:
+    """Админ = владелец из ADMIN_IDS, добавленный через /addadmin или админ самой группы."""
+    if user_id in OWNER_IDS or user_id in CONFIG["admins"]:
+        return True
+    if chat.type in ("group", "supergroup"):
+        cached = _ADMIN_CACHE.get(chat.id)
+        if cached and time.time() - cached[0] < 300:
+            return user_id in cached[1]
+        try:
+            admins = await bot.get_chat_administrators(chat.id)
+            ids = {a.user.id for a in admins}
+        except Exception:
+            ids = cached[1] if cached else set()
+        _ADMIN_CACHE[chat.id] = (time.time(), ids)
+        return user_id in ids
+    return False
+
+
+async def require_admin(message: Message) -> bool:
+    if await is_admin(message.bot, message.chat, message.from_user.id):
+        return True
+    await retry(lambda: message.answer("Эта команда только для админов."))
+    return False
+
+
+def origin_of(message: Message):
+    thread = message.message_thread_id if message.is_topic_message else None
+    return message.chat.id, thread
+
+
+def target_for(origin_chat: int, origin_thread):
+    """Куда слать уведомления: в привязанный топик (/bind) или туда, где работал админ."""
+    b = CONFIG["bound"]
+    if b:
+        return b["chat"], b["thread"]
+    return origin_chat, origin_thread
+
+
+async def post(bot: Bot, chat_id: int, thread, text: str):
+    try:
+        await retry(lambda: bot.send_message(
+            chat_id, text, message_thread_id=thread, parse_mode=ParseMode.HTML))
+    except Exception:
+        logging.exception("Не удалось отправить сообщение в %s/%s", chat_id, thread)
+
+
+# ───────────────────────── парсинг дат ─────────────────────────
+
+TIME_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+
+
+def parse_date(tok: str, today: date):
+    t = tok.lower()
+    if t in ("сегодня", "today"):
+        return today
+    if t in ("завтра", "tomorrow"):
+        return today + timedelta(days=1)
+    if t == "послезавтра":
+        return today + timedelta(days=2)
+    m = re.fullmatch(r"(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?", t)
+    if not m:
+        return None
+    dd, mm = int(m.group(1)), int(m.group(2))
+    try:
+        if m.group(3):
+            y = int(m.group(3))
+            y += 2000 if y < 100 else 0
+            return date(y, mm, dd)
+        d = date(today.year, mm, dd)
+        if (today - d).days > 60:  # дата давно прошла — значит, имеется в виду следующий год
+            d = date(today.year + 1, mm, dd)
+        return d
+    except ValueError:
+        return None
+
+
+def parse_parity(s: str):
+    s = s.lower()
+    if s.startswith(("нечет", "нечёт", "odd", "числ")):
+        return False
+    if s.startswith(("чет", "чёт", "even", "знам")):
+        return True
+    return None
+
+
+# ───────────────────────── команды ─────────────────────────
+
+HELP_TEXT = (
+    "<b>Команды для всех</b>\n"
+    "/schedule — кнопки с расписанием\n"
+    "/list — заметки и дедлайны\n"
+    "/myid — твой Telegram ID\n\n"
+    "<b>Команды для админов</b>\n"
+    "/cancel — отменить пару или вернуть её\n"
+    "/note <code>ДД.ММ текст</code> — заметка на день\n"
+    "/deadline <code>ДД.ММ [ЧЧ:ММ] текст</code> — дедлайн или контрольная\n"
+    "/del <code>номер</code> — удалить заметку или дедлайн\n"
+    "/setweek <code>чёт|нечёт</code> — какая сейчас неделя\n"
+    "/bind — слать уведомления и сводку в этот топик\n"
+    "/unbind — отключить привязку\n"
+    "/morning <code>ЧЧ:ММ</code> | <code>off</code> | <code>on</code> — утренняя сводка\n"
+    "/reload — перечитать schedule.json\n"
+    "/addadmin, /deladmin — ID или ответом на сообщение\n\n"
+    "Даты можно писать как <code>20.11</code>, <code>20.11.2026</code>, "
+    "<code>завтра</code>, <code>послезавтра</code>."
+)
+
+
+@dp.message(Command("start", "schedule"))
+async def cmd_schedule(message: Message):
+    await retry(lambda: message.answer("Выбери, что показать:", reply_markup=keyboard(None)))
+
+
+@dp.message(Command("help"))
+async def cmd_help(message: Message):
+    await retry(lambda: message.answer(HELP_TEXT, parse_mode=ParseMode.HTML))
+
+
+@dp.message(Command("myid"))
+async def cmd_myid(message: Message):
+    await retry(lambda: message.answer(
+        f"Твой Telegram ID: <code>{message.from_user.id}</code>", parse_mode=ParseMode.HTML))
+
+
+@dp.message(Command("list"))
+async def cmd_list(message: Message):
+    today = datetime.now(TZ).date()
+    await retry(lambda: message.answer(build_list(today), parse_mode=ParseMode.HTML))
+
+
+@dp.message(Command("cancel"))
+async def cmd_cancel(message: Message):
+    if not await require_admin(message):
+        return
+    PENDING.pop(message.from_user.id, None)
+    await retry(lambda: message.answer(ADMIN_MENU_TEXT, reply_markup=admin_days_kb(),
+                                       parse_mode=ParseMode.HTML))
+
+
+async def _add_event_cmd(message: Message, command: CommandObject, kind: str):
+    if not await require_admin(message):
+        return
+    today = datetime.now(TZ).date()
+    usage = ("Формат: /note <code>ДД.ММ текст</code>" if kind == "note"
+             else "Формат: /deadline <code>ДД.ММ [ЧЧ:ММ] текст</code>")
+    parts = (command.args or "").split(maxsplit=1)
+    d = parse_date(parts[0], today) if parts else None
+    if d is None or len(parts) < 2:
+        await retry(lambda: message.answer(usage, parse_mode=ParseMode.HTML))
+        return
+
+    rest, tm = parts[1].strip(), ""
+    if kind == "deadline":
+        first, *tail = rest.split(maxsplit=1)
+        m = TIME_RE.match(first)
+        if m:
+            tm = f"{int(m.group(1)):02d}:{m.group(2)}"
+            rest = tail[0].strip() if tail else ""
+    if not rest:
+        await retry(lambda: message.answer(usage, parse_mode=ParseMode.HTML))
+        return
+
+    eid = add_event(kind, d, tm, rest[:300])
+    e = {"kind": kind, "time": tm, "text": rest[:300]}
+    what = "Дедлайн добавлен" if kind == "deadline" else "Заметка добавлена"
+    text = (f"✅ {what} на {DAYS_SHORT[d.weekday()]} {d:%d.%m}:\n{event_line(e)}\n"
+            f"<i>Удалить: /del {eid}</i>")
+    await retry(lambda: message.answer(text, parse_mode=ParseMode.HTML))
+
+    # Если уведомления привязаны к другому топику — продублировать туда
+    chat, thread = origin_of(message)
+    tchat, tthread = target_for(chat, thread)
+    if (tchat, tthread) != (chat, thread):
+        title = "🔔 <b>Новый дедлайн</b>" if kind == "deadline" else "🔔 <b>Новая заметка</b>"
+        await post(message.bot, tchat, tthread,
+                   f"{title} на {DAYS_SHORT[d.weekday()]} {d:%d.%m}\n{event_line(e)}")
+
+
+@dp.message(Command("note"))
+async def cmd_note(message: Message, command: CommandObject):
+    await _add_event_cmd(message, command, "note")
+
+
+@dp.message(Command("deadline"))
+async def cmd_deadline(message: Message, command: CommandObject):
+    await _add_event_cmd(message, command, "deadline")
+
+
+@dp.message(Command("del"))
+async def cmd_del(message: Message, command: CommandObject):
+    if not await require_admin(message):
+        return
+    arg = (command.args or "").strip().lstrip("#")
+    if not arg.isdigit():
+        await retry(lambda: message.answer("Формат: /del <code>номер</code> (номера видно в /list)",
+                                           parse_mode=ParseMode.HTML))
+        return
+    eid = int(arg)
+    before = len(EVENTS["items"])
+    EVENTS["items"] = [e for e in EVENTS["items"] if e["id"] != eid]
+    if len(EVENTS["items"]) == before:
+        await retry(lambda: message.answer(f"Записи #{eid} нет."))
+        return
+    save_events()
+    await retry(lambda: message.answer(f"🗑 Запись #{eid} удалена."))
+
+
+@dp.message(Command("setweek"))
+async def cmd_setweek(message: Message, command: CommandObject):
+    today = datetime.now(TZ).date()
+    arg = (command.args or "").strip()
+    if not arg:
+        await retry(lambda: message.answer(
+            f"Сейчас неделя: {week_title(today)}.\n"
+            "Чтобы изменить: /setweek чёт или /setweek нечёт"))
+        return
+    if not await require_admin(message):
+        return
+    even = parse_parity(arg)
+    if even is None:
+        await retry(lambda: message.answer("Не понял. Пиши: /setweek чёт  или  /setweek нечёт"))
+        return
+    CONFIG["anchor"] = {"monday": monday_of(today).isoformat(), "even": even}
+    save_config()
+    mon = monday_of(today)
+    await retry(lambda: message.answer(
+        f"✅ Текущая неделя ({mon:%d.%m}–{mon + timedelta(days=6):%d.%m}): {week_title(today)}.\n"
+        f"Следующая: {week_title(today + timedelta(days=7))}."))
+
+
+@dp.message(Command("bind"))
+async def cmd_bind(message: Message):
+    if not await require_admin(message):
+        return
+    chat, thread = origin_of(message)
+    CONFIG["bound"] = {"chat": chat, "thread": thread}
+    save_config()
+    where = "в этот топик" if thread else "в этот чат"
+    await retry(lambda: message.answer(
+        f"✅ Теперь уведомления об отменах и утренняя сводка будут приходить {where}."))
+
+
+@dp.message(Command("unbind"))
+async def cmd_unbind(message: Message):
+    if not await require_admin(message):
+        return
+    CONFIG["bound"] = None
+    save_config()
+    await retry(lambda: message.answer(
+        "Привязка снята. Уведомления об отмене будут приходить туда, где ты отменяешь пару, "
+        "а утренняя сводка не будет отправляться."))
+
+
+@dp.message(Command("morning"))
+async def cmd_morning(message: Message, command: CommandObject):
+    m = CONFIG["morning"]
+    arg = (command.args or "").strip().lower()
+    if not arg:
+        state = f"включена, в {m['time']}" if m["enabled"] else "выключена"
+        bound = "" if CONFIG["bound"] else "\n⚠️ Топик не привязан — отправь /bind в нужном топике."
+        await retry(lambda: message.answer(f"☀️ Утренняя сводка: {state}.{bound}"))
+        return
+    if not await require_admin(message):
+        return
+    if arg in ("off", "выкл"):
+        m["enabled"] = False
+        text = "☀️ Утренняя сводка выключена."
+    elif arg in ("on", "вкл"):
+        m["enabled"] = True
+        text = f"☀️ Утренняя сводка включена, время {m['time']}."
+    else:
+        mt = TIME_RE.match(arg)
+        if not mt:
+            await retry(lambda: message.answer("Формат: /morning 08:00, /morning off или /morning on"))
+            return
+        m["time"] = f"{int(mt.group(1)):02d}:{mt.group(2)}"
+        m["enabled"] = True
+        m["last"] = ""  # если время ещё не прошло — сводка придёт сегодня
+        text = f"☀️ Утренняя сводка включена, время {m['time']}."
+    save_config()
+    if m["enabled"] and not CONFIG["bound"]:
+        text += "\n⚠️ Топик не привязан — отправь /bind в нужном топике."
+    await retry(lambda: message.answer(text))
+
+
+@dp.message(Command("reload"))
+async def cmd_reload(message: Message):
+    if not await require_admin(message):
+        return
+    try:
+        data = read_schedule_file()
+    except Exception as e:
+        await retry(lambda: message.answer(f"❌ Ошибка в schedule.json: {e}"))
+        return
+    SCHEDULE.clear()
+    SCHEDULE.update(data)
+    await retry(lambda: message.answer("✅ Расписание перечитано из schedule.json."))
+
+
+def _target_user_id(message: Message, command: CommandObject):
+    arg = (command.args or "").strip()
+    if arg.lstrip("-").isdigit():
+        return int(arg)
+    r = message.reply_to_message
+    # в топиках каждое сообщение «отвечает» на служебное сообщение создания топика — его пропускаем
+    if r and r.from_user and not r.forum_topic_created:
+        return r.from_user.id
+    return None
+
+
+@dp.message(Command("addadmin"))
+async def cmd_addadmin(message: Message, command: CommandObject):
+    if not await require_admin(message):
+        return
+    uid = _target_user_id(message, command)
+    if uid is None:
+        await retry(lambda: message.answer("Формат: /addadmin <code>ID</code> или ответом на сообщение человека",
+                                           parse_mode=ParseMode.HTML))
+        return
+    if uid not in CONFIG["admins"]:
+        CONFIG["admins"].append(uid)
+        save_config()
+    await retry(lambda: message.answer(f"✅ Админ добавлен: <code>{uid}</code>",
+                                       parse_mode=ParseMode.HTML))
+
+
+@dp.message(Command("deladmin"))
+async def cmd_deladmin(message: Message, command: CommandObject):
+    if not await require_admin(message):
+        return
+    uid = _target_user_id(message, command)
+    if uid is None or uid not in CONFIG["admins"]:
+        await retry(lambda: message.answer(
+            "Такого админа нет в ручном списке. Админов группы и владельцев из ADMIN_IDS "
+            "этой командой не убрать."))
+        return
+    CONFIG["admins"].remove(uid)
+    save_config()
+    await retry(lambda: message.answer(f"🗑 Админ удалён: <code>{uid}</code>",
+                                       parse_mode=ParseMode.HTML))
+
+
+# ───────────────────────── кнопки расписания ─────────────────────────
+
+@dp.callback_query(F.data.regexp(r"^(now|w:\d+|day:\d+)$"))
+async def on_button(call: CallbackQuery):
+    now = datetime.now(TZ)
+    today = now.date()
+    data = call.data
+
+    if data == "now":
+        text, markup = build_now(now), keyboard(None)
+    elif data.startswith("w:"):
+        n = max(0, min(MAX_AHEAD, int(data.split(":")[1])))
+        monday = monday_of(today) + timedelta(days=7 * n)
+        text, markup = build_week(monday, today, week_label(n)), keyboard(("w", n))
+    else:
+        n = max(1, min(MAX_DAYS, int(data.split(":")[1])))
+        text = build_day(today + timedelta(days=n), today)
+        markup = keyboard(("d", n))
+
+    await safe_edit(call.message, text, markup)
+    await safe_answer(call)
+
+
+# ───────────────────────── админ-панель отмены ─────────────────────────
+
+@dp.callback_query(F.data.startswith("c:"))
+async def on_admin(call: CallbackQuery):
+    uid = call.from_user.id
+    msg = call.message
+    if not await is_admin(call.bot, msg.chat, uid):
+        await safe_answer(call, "Только для админов", alert=True)
+        return
+
+    chat, thread = msg.chat.id, (msg.message_thread_id if msg.is_topic_message else None)
+    parts = call.data.split(":")
+    action = parts[1]
+
+    if action == "x":
+        PENDING.pop(uid, None)
+        try:
+            await msg.delete()
+        except TelegramBadRequest:
+            pass
+        await safe_answer(call)
+        return
+
+    if action == "menu":
+        PENDING.pop(uid, None)
+        await safe_edit(msg, ADMIN_MENU_TEXT, admin_days_kb())
+        await safe_answer(call)
+        return
+
+    d = datetime.strptime(parts[2], "%Y%m%d").date()
+
+    if action == "d":
+        PENDING.pop(uid, None)
+        await safe_edit(msg, admin_day_text(d), admin_lessons_kb(d))
+        await safe_answer(call)
+        return
+
+    if action == "l":
+        hhmm = parts[3]
+        item = next((x for x in lessons_on(d) if f"{x[0]:%H%M}" == hhmm), None)
+        if item is None:
+            await safe_answer(call, "Такой пары нет", alert=True)
+            return
+        s, e, n, r = item
+        key = ckey(s)
+
+        if key in CANCELS:  # вернуть пару
+            del CANCELS[key]
+            save_cancels()
+            await safe_edit(msg, admin_day_text(d), admin_lessons_kb(d))
+            await safe_answer(call, "Пара возвращена ✅")
+            tchat, tthread = target_for(chat, thread)
+            await post(call.bot, tchat, tthread,
+                       f"✅ <b>Пара возвращена</b>\n{DAYS_SHORT[d.weekday()]} {d:%d.%m}, "
+                       f"{html.escape(fmt(s, n, r))}")
+            return
+
+        PENDING[uid] = {"chat": chat, "thread": thread, "msg": msg.message_id,
+                        "key": key, "date": d, "item": item}
+        cancel_kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="◀️ Не отменять", callback_data=f"c:d:{d:%Y%m%d}")]])
+        await safe_edit(
+            msg,
+            f"Отмена пары:\n<b>{html.escape(fmt(s, n, r))}</b> ({d:%d.%m})\n\n"
+            "✍️ Напиши причину <b>ответом на это сообщение</b>\n"
+            "(или отправь «-», если причину указывать не нужно).",
+            cancel_kb)
+        await safe_answer(call)
+
+
+def is_pending_reply(message: Message) -> bool:
+    if not message.from_user or not message.text:
+        return False
+    p = PENDING.get(message.from_user.id)
+    return bool(p and p["chat"] == message.chat.id)
+
+
+@dp.message(F.text, is_pending_reply)
+async def receive_reason(message: Message):
+    p = PENDING.pop(message.from_user.id)
+    text = message.text.strip()
+    reason = "" if text in {"-", "—", "–"} else text[:200]
+
+    CANCELS[p["key"]] = reason
+    save_cancels()
+
+    d = p["date"]
+    s, e, n, r = p["item"]
+    try:
+        await retry(lambda: message.bot.edit_message_text(
+            chat_id=p["chat"], message_id=p["msg"],
+            text=admin_day_text(d) + "\n\n✅ Пара отменена, уведомление отправлено.",
+            reply_markup=admin_lessons_kb(d), parse_mode=ParseMode.HTML))
+    except TelegramBadRequest:
+        pass
+    try:
+        await message.delete()
+    except TelegramBadRequest:
+        pass
+
+    # оповещение об отмене
+    note = (f"❌ <b>Пара отменена</b>\n{DAYS_SHORT[d.weekday()]} {d:%d.%m}, "
+            f"{html.escape(fmt(s, n, r))}")
+    if reason:
+        note += f"\nПричина: <i>{html.escape(reason)}</i>"
+    tchat, tthread = target_for(p["chat"], p["thread"])
+    await post(message.bot, tchat, tthread, note)
+
+
+# ───────────────────────── утренняя сводка ─────────────────────────
+
+async def morning_tick(bot: Bot):
+    now = datetime.now(TZ)
+    today = now.date()
+    prune_events(today)
+
+    m, b = CONFIG["morning"], CONFIG["bound"]
+    if not (m["enabled"] and b) or m["last"] == today.isoformat():
+        return
+    h, mi = map(int, m["time"].split(":"))
+    due = now.replace(hour=h, minute=mi, second=0, microsecond=0)
+    if not (due <= now < due + timedelta(hours=3)):  # не слать совсем запоздавшую сводку
+        return
+
+    m["last"] = today.isoformat()
+    save_config()
+    text = build_morning(today)
+    if text:
+        await post(bot, b["chat"], b["thread"], text)
+
+
+async def morning_loop(bot: Bot):
+    while True:
+        try:
+            await morning_tick(bot)
+        except Exception:
+            logging.exception("Ошибка утренней сводки")
+        await asyncio.sleep(30)
+
+
+async def main():
+    logging.basicConfig(level=logging.INFO)
+    bot = Bot(TOKEN, session=AiohttpSession(timeout=60))
+    task = asyncio.create_task(morning_loop(bot))
+    try:
+        await dp.start_polling(bot)
+    finally:
+        task.cancel()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
