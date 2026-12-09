@@ -5,10 +5,12 @@ import hmac
 import html
 import json
 import logging
+import mimetypes
 import os
 import re
 import time
 import urllib.parse
+import uuid
 from datetime import date, datetime, timedelta, timezone
 
 import aiohttp
@@ -37,12 +39,15 @@ GH_REPO = os.getenv("GH_REPO", "")  # например: noterq/shedulik-app
 APP_URL = os.getenv("APP_URL", "https://t.me/pipiskiiiq_bot/shedilk")
 API_PORT = int(os.getenv("PORT", "8080"))
 
-OWNER_IDS_RAW = os.getenv("ADMIN_IDS", "829970441, 5469525066")
+OWNER_IDS_RAW = os.getenv("ADMIN_IDS", "829970441, 469525066, 5469525066")
 OWNER_IDS = {int(x) for x in OWNER_IDS_RAW.replace(" ", "").split(",") if x.isdigit()}
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.getenv("DATA_DIR") or APP_DIR
+UPLOADS_DIR = os.path.join(DATA_DIR, "uploads")
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 МБ
 os.makedirs(DATA_DIR, exist_ok=True)
+os.makedirs(UPLOADS_DIR, exist_ok=True)
 
 LESSON_MINUTES = 90
 MAX_AHEAD = 3
@@ -50,6 +55,8 @@ MAX_DAYS = 14
 
 DAYS = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"]
 DAYS_SHORT = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+
+BOT_INSTANCE: Bot | None = None
 
 
 # ───────────────────────── файлы-хранилища ─────────────────────────
@@ -349,6 +356,68 @@ async def api_post_hw(request: web.Request):
     return web.json_response({"ok": True, "homework": HOMEWORK["items"]})
 
 
+async def api_upload_file(request: web.Request):
+    """Загрузка файлов к зачётам (только для админов)."""
+    user = verify_telegram_init_data(request.headers.get("X-Telegram-Init-Data", ""))
+    uid = int(user["id"]) if user and "id" in user else None
+    if not uid or uid not in all_admin_ids():
+        return web.json_response({"error": "Только админы могут загружать файлы"}, status=403)
+
+    reader = await request.multipart()
+    field = await reader.next()
+    if not field or field.name != "file":
+        return web.json_response({"error": "Файл не передан"}, status=400)
+
+    orig_name = os.path.basename(field.filename or "file").strip() or "file"
+    _, ext = os.path.splitext(orig_name)
+    safe_ext = re.sub(r"[^a-zA-Z0-9.]", "", ext)[:10]
+    stored_name = f"{int(time.time())}_{uuid.uuid4().hex[:8]}{safe_ext}"
+    dest_path = os.path.join(UPLOADS_DIR, stored_name)
+
+    size = 0
+    try:
+        with open(dest_path, "wb") as f:
+            while True:
+                chunk = await field.read_chunk()
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > MAX_UPLOAD_BYTES:
+                    f.close()
+                    os.remove(dest_path)
+                    return web.json_response({"error": "Файл больше 25 МБ"}, status=413)
+                f.write(chunk)
+    except Exception:
+        if os.path.exists(dest_path):
+            os.remove(dest_path)
+        return web.json_response({"error": "Ошибка сохранения файла"}, status=500)
+
+    return web.json_response({
+        "ok": True,
+        "file": {"name": orig_name[:120], "stored": stored_name, "size": size}
+    })
+
+
+async def api_serve_file(request: web.Request):
+    """Отдача прикреплённого файла по имени."""
+    stored_name = os.path.basename(request.match_info["filename"])
+    file_path = os.path.join(UPLOADS_DIR, stored_name)
+    if not os.path.isfile(file_path):
+        return web.Response(status=404, text="Файл не найден")
+
+    display_name = request.query.get("name") or stored_name
+    encoded_name = urllib.parse.quote(display_name)
+    mime_type = mimetypes.guess_type(display_name)[0] or "application/octet-stream"
+
+    return web.FileResponse(
+        path=file_path,
+        headers={
+            "Content-Type": mime_type,
+            "Content-Disposition": f"inline; filename*=UTF-8''{encoded_name}",
+        },
+    )
+
+
 async def api_post_exams(request: web.Request):
     """Редактировать зачёты могут ТОЛЬКО админы."""
     user = verify_telegram_init_data(request.headers.get("X-Telegram-Init-Data", ""))
@@ -365,6 +434,17 @@ async def api_post_exams(request: web.Request):
         ex_date = str(body.get("date", "")).strip()[:20]
         room = str(body.get("room", "")).strip()[:40]
         topics = [str(t).strip()[:300] for t in body.get("topics", []) if str(t).strip()]
+        raw_files = body.get("files", [])
+        files = [
+            {
+                "name": str(f.get("name", "Файл"))[:120],
+                "stored": os.path.basename(str(f.get("stored", ""))),
+                "size": int(f.get("size", 0)),
+            }
+            for f in raw_files
+            if isinstance(f, dict) and f.get("stored")
+        ]
+
         if not subject or not ex_date:
             return web.json_response({"error": "Укажи предмет и дату"}, status=400)
 
@@ -379,6 +459,7 @@ async def api_post_exams(request: web.Request):
                 "date": ex_date,
                 "room": room,
                 "topics": topics,
+                "files": files,
             })
         else:
             item_id = str(body.get("id", ""))
@@ -390,6 +471,7 @@ async def api_post_exams(request: web.Request):
                         "date": ex_date,
                         "room": room,
                         "topics": topics,
+                        "files": files,
                     })
                     break
         save_exams()
@@ -403,6 +485,62 @@ async def api_post_exams(request: web.Request):
         return web.json_response({"error": "Неизвестное действие"}, status=400)
 
     return web.json_response({"ok": True, "exams": EXAMS["items"]})
+
+
+async def api_post_cancel(request: web.Request):
+    """Отмена и возврат пар из Mini App (только для админов)."""
+    user = verify_telegram_init_data(request.headers.get("X-Telegram-Init-Data", ""))
+    uid = int(user["id"]) if user and "id" in user else None
+    if not uid or uid not in all_admin_ids():
+        return web.json_response({"error": "Только админы могут отменять пары"}, status=403)
+
+    body = await request.json()
+    action = body.get("action")
+    iso_date = str(body.get("date", "")).strip()
+    time_str = str(body.get("time", "")).strip()
+    subject = str(body.get("subject", "")).strip()
+    room = str(body.get("room", "")).strip()
+    reason = str(body.get("reason", "")).strip()[:200]
+
+    if not iso_date or not time_str:
+        return web.json_response({"error": "Не указана дата или время пары"}, status=400)
+
+    key = f"{iso_date}|{time_str}"
+    try:
+        d = date.fromisoformat(iso_date)
+        date_label = f"{DAYS_SHORT[d.weekday()]} {d:%d.%m}"
+    except ValueError:
+        date_label = iso_date
+
+    room_part = f" · {room}" if room else ""
+    lesson_label = f"{time_str} {subject}{room_part}".strip()
+
+    if action == "cancel":
+        CANCELS[key] = reason
+        save_cancels()
+        if BOT_INSTANCE and CONFIG.get("bound"):
+            b = CONFIG["bound"]
+            note = f"❌ <b>Пара отменена</b>\n{date_label}, {html.escape(lesson_label)}"
+            if reason:
+                note += f"\nПричина: <i>{html.escape(reason)}</i>"
+            await post(BOT_INSTANCE, b["chat"], b["thread"], note)
+
+    elif action == "restore":
+        CANCELS.pop(key, None)
+        save_cancels()
+        if BOT_INSTANCE and CONFIG.get("bound"):
+            b = CONFIG["bound"]
+            await post(
+                BOT_INSTANCE,
+                b["chat"],
+                b["thread"],
+                f"✅ <b>Пара возвращена</b>\n{date_label}, {html.escape(lesson_label)}",
+            )
+
+    else:
+        return web.json_response({"error": "Неизвестное действие"}, status=400)
+
+    return web.json_response({"ok": True, "cancellations": CANCELS})
 
 
 # ───────────────────────── четность недели ─────────────────────────
@@ -853,7 +991,7 @@ HELP_TEXT = (
     "/unbind — отключить привязку\n"
     "/morning <code>ЧЧ:ММ</code> | <code>off</code> | <code>on</code> — утренняя сводка\n"
     "/reload — перечитать schedule.json\n"
-    "/addadmin, /deladmin — ID или ответом на сообщение"
+    "/addadmin, /deladmin, /admins — управление админами"
 )
 
 
@@ -959,7 +1097,7 @@ async def cmd_exam(message: Message, command: CommandObject):
     EXAMS["next_id"] += 1
     EXAMS["items"].append({
         "id": f"ex_{eid}", "num": eid, "subject": subject,
-        "date": d.isoformat(), "type": "Зачёт", "room": room, "topics": topics
+        "date": d.isoformat(), "type": "Зачёт", "room": room, "topics": topics, "files": []
     })
     save_exams()
     await retry(lambda: message.answer(
@@ -1154,6 +1292,14 @@ def _target_user_id(message: Message, command: CommandObject):
     return None
 
 
+@dp.message(Command("admins"))
+async def cmd_admins(message: Message):
+    if not await require_admin(message):
+        return
+    ids = "\n".join(f"• <code>{uid}</code>" for uid in sorted(all_admin_ids()))
+    await retry(lambda: message.answer(f"👑 <b>Администраторы бота:</b>\n{ids}", parse_mode=ParseMode.HTML))
+
+
 @dp.message(Command("addadmin"))
 async def cmd_addadmin(message: Message, command: CommandObject):
     if not await require_admin(message):
@@ -1163,7 +1309,7 @@ async def cmd_addadmin(message: Message, command: CommandObject):
         await retry(lambda: message.answer("Формат: /addadmin <code>ID</code> или ответом на сообщение человека",
                                            parse_mode=ParseMode.HTML))
         return
-    if uid not in CONFIG["admins"]:
+    if uid not in all_admin_ids():
         CONFIG["admins"].append(uid)
         save_config()
     await retry(lambda: message.answer(f"✅ Админ добавлен: <code>{uid}</code>",
@@ -1347,20 +1493,26 @@ async def morning_loop(bot: Bot):
 
 
 async def main():
+    global BOT_INSTANCE
     logging.basicConfig(level=logging.INFO)
     await sync_to_github()
 
-    app = web.Application(middlewares=[cors_middleware])
+    bot = Bot(TOKEN, session=AiohttpSession(timeout=60))
+    BOT_INSTANCE = bot
+
+    app = web.Application(middlewares=[cors_middleware], client_max_size=MAX_UPLOAD_BYTES)
     app.router.add_get("/api/data", api_get_data)
     app.router.add_post("/api/hw", api_post_hw)
     app.router.add_post("/api/exams", api_post_exams)
+    app.router.add_post("/api/cancel", api_post_cancel)
+    app.router.add_post("/api/upload", api_upload_file)
+    app.router.add_get("/files/{filename}", api_serve_file)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", API_PORT)
     await site.start()
     logging.info("Mini App API запущен на порту %s", API_PORT)
 
-    bot = Bot(TOKEN, session=AiohttpSession(timeout=60))
     task = asyncio.create_task(morning_loop(bot))
     try:
         await dp.start_polling(bot)
