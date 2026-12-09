@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import html
 import json
 import logging
@@ -7,25 +8,34 @@ import re
 import time
 from datetime import date, datetime, timedelta, timezone
 
+import aiohttp
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.filters import Command, CommandObject
-from aiogram.types import (CallbackQuery, InlineKeyboardButton,
-                           InlineKeyboardMarkup, Message)
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 try:
     from zoneinfo import ZoneInfo
     TZ = ZoneInfo(os.getenv("TZ_NAME", "Asia/Vladivostok"))
 except Exception:  # на Windows без пакета tzdata
-    TZ = timezone(timedelta(hours=10))  # МСК
+    TZ = timezone(timedelta(hours=10))
 
-TOKEN = os.getenv("BOT_TOKEN")
+TOKEN = os.getenv("BOT_TOKEN", "")
+GH_TOKEN = os.getenv("GH_TOKEN", "")
+GH_REPO = os.getenv("GH_REPO", "")  # например: noterq/shedulik-app
 
-# «Главные» админы, которым доступно всё всегда (через запятую). Свой ID — команда /myid.
-# Админы группы определяются автоматически, сюда можно вписать дополнительных.
-OWNER_IDS_RAW = os.getenv("ADMIN_IDS", "829970441, 469525066")
+# Вставь сюда ссылку на Mini App от @BotFather (работает и в личке, и в топиках)
+APP_URL = os.getenv("APP_URL", "https://t.me/pipiskiiiq_bot/shedilk")
+
+# «Главные» админы (через запятую). Свой ID — команда /myid.
+OWNER_IDS_RAW = os.getenv("ADMIN_IDS", "829970441, 5469525066")
 OWNER_IDS = {int(x) for x in OWNER_IDS_RAW.replace(" ", "").split(",") if x.isdigit()}
 
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -54,6 +64,8 @@ def jsave(name: str, data) -> None:
 
 CANCELS: dict = jload("cancellations.json", {})  # {"2026-11-16|12:20": "причина"}
 EVENTS: dict = jload("events.json", {"next_id": 1, "items": []})
+EXAMS: dict = jload("exams.json", {"next_id": 1, "items": []})
+HOMEWORK: dict = jload("homework.json", {"next_id": 1, "items": []})
 
 CONFIG: dict = {
     "admins": [],                       # админы, добавленные вручную через /addadmin
@@ -69,9 +81,82 @@ for _k, _v in _loaded.items():
         CONFIG[_k] = _v
 
 
-def save_cancels(): jsave("cancellations.json", CANCELS)
-def save_events(): jsave("events.json", EVENTS)
-def save_config(): jsave("config.json", CONFIG)
+# ───────────────────────── синхронизация с GitHub (Mini App) ─────────────────────────
+
+async def sync_to_github() -> None:
+    """Выгружает актуальные данные (расписание, отмены, зачёты, ДЗ) в data.json на GitHub."""
+    if not GH_TOKEN or not GH_REPO:
+        return
+
+    payload = {
+        "anchor": CONFIG["anchor"],
+        "schedule": {
+            k: {str(d): [list(x) for x in v] for d, v in days.items()}
+            for k, days in SCHEDULE.items()
+        },
+        "cancellations": CANCELS,
+        "exams": EXAMS["items"],
+        "homework": HOMEWORK["items"],
+    }
+    content_b64 = base64.b64encode(
+        json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    ).decode("ascii")
+
+    url = f"https://api.github.com/repos/{GH_REPO}/contents/data.json"
+    headers = {
+        "Authorization": f"Bearer {GH_TOKEN}",
+        "Accept": "application/vnd.github+json",
+    }
+
+    try:
+        async with aiohttp.ClientSession(headers=headers) as sess:
+            sha = None
+            async with sess.get(url) as resp:
+                if resp.status == 200:
+                    sha = (await resp.json()).get("sha")
+
+            body = {"message": "sync from bot", "content": content_b64}
+            if sha:
+                body["sha"] = sha
+
+            async with sess.put(url, json=body) as resp:
+                if resp.status not in (200, 201):
+                    logging.error("GitHub sync error %s: %s", resp.status, await resp.text())
+                else:
+                    logging.info("GitHub data.json успешно синхронизирован")
+    except Exception:
+        logging.exception("Ошибка синхронизации с GitHub")
+
+
+def trigger_sync() -> None:
+    try:
+        asyncio.get_running_loop().create_task(sync_to_github())
+    except RuntimeError:
+        pass
+
+
+def save_cancels():
+    jsave("cancellations.json", CANCELS)
+    trigger_sync()
+
+
+def save_events():
+    jsave("events.json", EVENTS)
+
+
+def save_config():
+    jsave("config.json", CONFIG)
+    trigger_sync()
+
+
+def save_exams():
+    jsave("exams.json", EXAMS)
+    trigger_sync()
+
+
+def save_hw():
+    jsave("homework.json", HOMEWORK)
+    trigger_sync()
 
 
 # ───────────────────────── расписание (schedule.json) ─────────────────────────
@@ -292,7 +377,6 @@ def build_now(now: datetime) -> str:
     if ev:
         lines += [""] + [event_line(e) for e in ev]
 
-    # Если пар больше нет — показать ближайший учебный день
     if not upcoming and not current:
         d = today
         for _ in range(8):
@@ -401,7 +485,10 @@ def week_label(offset: int) -> str:
 def keyboard(view=None) -> InlineKeyboardMarkup:
     """view: None — главный экран; ('w', n) — неделя; ('d', n) — день через n дней от сегодня."""
     if view is None:
-        rows = [
+        rows = []
+        if APP_URL and "ТВОЙ_БОТ" not in APP_URL:
+            rows.append([InlineKeyboardButton(text="📱 Открыть приложение", url=APP_URL)])
+        rows += [
             [InlineKeyboardButton(text="📅 Что сейчас?", callback_data="now"),
              InlineKeyboardButton(text="🌙 Завтра", callback_data="day:1")],
             [InlineKeyboardButton(text="🗓 Эта неделя", callback_data="w:0"),
@@ -469,9 +556,8 @@ def admin_day_text(d: date) -> str:
 
 dp = Dispatcher()
 
-# Ожидание причины: {user_id: {"chat", "thread", "msg", "key", "date"}}
 PENDING: dict = {}
-_ADMIN_CACHE: dict = {}  # chat_id -> (время, set(id))
+_ADMIN_CACHE: dict = {}
 
 
 async def retry(coro_func, attempts: int = 3):
@@ -501,7 +587,6 @@ async def safe_answer(call: CallbackQuery, text: str = None, alert: bool = False
 
 
 async def is_admin(bot: Bot, chat, user_id: int) -> bool:
-    """Админ = владелец из ADMIN_IDS, добавленный через /addadmin или админ самой группы."""
     if user_id in OWNER_IDS or user_id in CONFIG["admins"]:
         return True
     if chat.type in ("group", "supergroup"):
@@ -531,7 +616,6 @@ def origin_of(message: Message):
 
 
 def target_for(origin_chat: int, origin_thread):
-    """Куда слать уведомления: в привязанный топик (/bind) или туда, где работал админ."""
     b = CONFIG["bound"]
     if b:
         return b["chat"], b["thread"]
@@ -569,7 +653,7 @@ def parse_date(tok: str, today: date):
             y += 2000 if y < 100 else 0
             return date(y, mm, dd)
         d = date(today.year, mm, dd)
-        if (today - d).days > 60:  # дата давно прошла — значит, имеется в виду следующий год
+        if (today - d).days > 60:
             d = date(today.year + 1, mm, dd)
         return d
     except ValueError:
@@ -589,10 +673,14 @@ def parse_parity(s: str):
 
 HELP_TEXT = (
     "<b>Команды для всех</b>\n"
-    "/schedule — кнопки с расписанием\n"
+    "/schedule — кнопки с расписанием и Mini App\n"
     "/list — заметки и дедлайны\n"
     "/myid — твой Telegram ID\n\n"
-    "<b>Команды для админов</b>\n"
+    "<b>Команды для админов (Mini App + чат)</b>\n"
+    "/hw <code>ДД.ММ Предмет | Текст</code> — добавить ДЗ\n"
+    "/delhw <code>номер</code> — удалить ДЗ\n"
+    "/exam <code>ДД.ММ Предмет | Ауд. | Тема 1; Тема 2</code> — добавить зачёт\n"
+    "/delexam <code>номер</code> — удалить зачёт\n"
     "/cancel — отменить пару или вернуть её\n"
     "/note <code>ДД.ММ текст</code> — заметка на день\n"
     "/deadline <code>ДД.ММ [ЧЧ:ММ] текст</code> — дедлайн или контрольная\n"
@@ -639,6 +727,107 @@ async def cmd_cancel(message: Message):
                                        parse_mode=ParseMode.HTML))
 
 
+@dp.message(Command("hw"))
+async def cmd_hw(message: Message, command: CommandObject):
+    """Формат: /hw 14.12 Матан | Решить задачи 12-18"""
+    if not await require_admin(message):
+        return
+    args = (command.args or "").strip()
+    if "|" not in args:
+        await retry(lambda: message.answer(
+            "Формат: /hw <code>ДД.ММ Предмет | Текст задания</code>", parse_mode=ParseMode.HTML))
+        return
+    left, text = [x.strip() for x in args.split("|", 1)]
+    parts = left.split(maxsplit=1)
+    if len(parts) < 2 or not text:
+        await retry(lambda: message.answer(
+            "Формат: /hw <code>ДД.ММ Предмет | Текст задания</code>", parse_mode=ParseMode.HTML))
+        return
+
+    deadline, subject = parts[0], parts[1]
+    hid = HOMEWORK["next_id"]
+    HOMEWORK["next_id"] += 1
+    HOMEWORK["items"].append({
+        "id": f"hw_{hid}", "num": hid, "deadline": deadline, "subject": subject, "text": text
+    })
+    save_hw()
+    await retry(lambda: message.answer(
+        f"✅ ДЗ <code>#{hid}</code> добавлено ({html.escape(subject)}, до {html.escape(deadline)}).\n"
+        f"Удалить: /delhw {hid}", parse_mode=ParseMode.HTML))
+
+
+@dp.message(Command("delhw"))
+async def cmd_delhw(message: Message, command: CommandObject):
+    if not await require_admin(message):
+        return
+    arg = (command.args or "").strip().lstrip("#")
+    if not arg.isdigit():
+        await retry(lambda: message.answer("Формат: /delhw <code>номер</code>", parse_mode=ParseMode.HTML))
+        return
+    hid = int(arg)
+    before = len(HOMEWORK["items"])
+    HOMEWORK["items"] = [x for x in HOMEWORK["items"] if x.get("num") != hid]
+    if len(HOMEWORK["items"]) == before:
+        await retry(lambda: message.answer(f"ДЗ #{hid} не найдено."))
+        return
+    save_hw()
+    await retry(lambda: message.answer(f"🗑 ДЗ #{hid} удалено."))
+
+
+@dp.message(Command("exam"))
+async def cmd_exam(message: Message, command: CommandObject):
+    """Формат: /exam 24.12 Матан | 418 | Пределы; Производные; Интегралы"""
+    if not await require_admin(message):
+        return
+    args = (command.args or "").strip()
+    parts = [x.strip() for x in args.split("|")]
+    if len(parts) < 3:
+        await retry(lambda: message.answer(
+            "Формат: /exam <code>ДД.ММ Предмет | Ауд. | Тема 1; Тема 2; Тема 3</code>",
+            parse_mode=ParseMode.HTML))
+        return
+    left_parts = parts[0].split(maxsplit=1)
+    d = parse_date(left_parts[0], datetime.now(TZ).date()) if left_parts else None
+    if d is None or len(left_parts) < 2:
+        await retry(lambda: message.answer(
+            "Неверная дата. Пример: /exam <code>24.12 Матан | 418 | Тема 1; Тема 2</code>",
+            parse_mode=ParseMode.HTML))
+        return
+
+    subject = left_parts[1]
+    room = parts[1]
+    topics = [t.strip() for t in parts[2].split(";") if t.strip()]
+    eid = EXAMS["next_id"]
+    EXAMS["next_id"] += 1
+    EXAMS["items"].append({
+        "id": f"ex_{eid}", "num": eid, "subject": subject,
+        "date": d.isoformat(), "type": "Зачёт", "room": room, "topics": topics
+    })
+    save_exams()
+    await retry(lambda: message.answer(
+        f"🎓 Зачёт <code>#{eid}</code> добавлен: {html.escape(subject)} "
+        f"({d:%d.%m}, ауд. {html.escape(room)}), тем: {len(topics)}.\n"
+        f"Удалить: /delexam {eid}", parse_mode=ParseMode.HTML))
+
+
+@dp.message(Command("delexam"))
+async def cmd_delexam(message: Message, command: CommandObject):
+    if not await require_admin(message):
+        return
+    arg = (command.args or "").strip().lstrip("#")
+    if not arg.isdigit():
+        await retry(lambda: message.answer("Формат: /delexam <code>номер</code>", parse_mode=ParseMode.HTML))
+        return
+    eid = int(arg)
+    before = len(EXAMS["items"])
+    EXAMS["items"] = [x for x in EXAMS["items"] if x.get("num") != eid]
+    if len(EXAMS["items"]) == before:
+        await retry(lambda: message.answer(f"Зачёт #{eid} не найден."))
+        return
+    save_exams()
+    await retry(lambda: message.answer(f"🗑 Зачёт #{eid} удалён."))
+
+
 async def _add_event_cmd(message: Message, command: CommandObject, kind: str):
     if not await require_admin(message):
         return
@@ -669,7 +858,6 @@ async def _add_event_cmd(message: Message, command: CommandObject, kind: str):
             f"<i>Удалить: /del {eid}</i>")
     await retry(lambda: message.answer(text, parse_mode=ParseMode.HTML))
 
-    # Если уведомления привязаны к другому топику — продублировать туда
     chat, thread = origin_of(message)
     tchat, tthread = target_for(chat, thread)
     if (tchat, tthread) != (chat, thread):
@@ -777,7 +965,7 @@ async def cmd_morning(message: Message, command: CommandObject):
             return
         m["time"] = f"{int(mt.group(1)):02d}:{mt.group(2)}"
         m["enabled"] = True
-        m["last"] = ""  # если время ещё не прошло — сводка придёт сегодня
+        m["last"] = ""
         text = f"☀️ Утренняя сводка включена, время {m['time']}."
     save_config()
     if m["enabled"] and not CONFIG["bound"]:
@@ -796,7 +984,8 @@ async def cmd_reload(message: Message):
         return
     SCHEDULE.clear()
     SCHEDULE.update(data)
-    await retry(lambda: message.answer("✅ Расписание перечитано из schedule.json."))
+    trigger_sync()
+    await retry(lambda: message.answer("✅ Расписание перечитано из schedule.json и синхронизировано."))
 
 
 def _target_user_id(message: Message, command: CommandObject):
@@ -804,7 +993,6 @@ def _target_user_id(message: Message, command: CommandObject):
     if arg.lstrip("-").isdigit():
         return int(arg)
     r = message.reply_to_message
-    # в топиках каждое сообщение «отвечает» на служебное сообщение создания топика — его пропускаем
     if r and r.from_user and not r.forum_topic_created:
         return r.from_user.id
     return None
@@ -911,7 +1099,7 @@ async def on_admin(call: CallbackQuery):
         s, e, n, r = item
         key = ckey(s)
 
-        if key in CANCELS:  # вернуть пару
+        if key in CANCELS:
             del CANCELS[key]
             save_cancels()
             await safe_edit(msg, admin_day_text(d), admin_lessons_kb(d))
@@ -965,7 +1153,6 @@ async def receive_reason(message: Message):
     except TelegramBadRequest:
         pass
 
-    # оповещение об отмене
     note = (f"❌ <b>Пара отменена</b>\n{DAYS_SHORT[d.weekday()]} {d:%d.%m}, "
             f"{html.escape(fmt(s, n, r))}")
     if reason:
@@ -986,7 +1173,7 @@ async def morning_tick(bot: Bot):
         return
     h, mi = map(int, m["time"].split(":"))
     due = now.replace(hour=h, minute=mi, second=0, microsecond=0)
-    if not (due <= now < due + timedelta(hours=3)):  # не слать совсем запоздавшую сводку
+    if not (due <= now < due + timedelta(hours=3)):
         return
 
     m["last"] = today.isoformat()
@@ -1007,6 +1194,7 @@ async def morning_loop(bot: Bot):
 
 async def main():
     logging.basicConfig(level=logging.INFO)
+    await sync_to_github()  # первичная выгрузка data.json при старте
     bot = Bot(TOKEN, session=AiohttpSession(timeout=60))
     task = asyncio.create_task(morning_loop(bot))
     try:
