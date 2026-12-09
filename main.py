@@ -18,7 +18,7 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
     CallbackQuery,
@@ -81,6 +81,11 @@ CANCELS: dict = jload("cancellations.json", {})
 EVENTS: dict = jload("events.json", {"next_id": 1, "items": []})
 EXAMS: dict = jload("exams.json", {"next_id": 1, "items": []})
 HOMEWORK: dict = jload("homework.json", {"next_id": 1, "items": []})
+HW_LOGS: dict = jload("hw_logs.json", {"items": []})
+TEACHERS: dict = jload("teachers.json", {"next_id": 1, "items": []})
+TOPICS: dict = jload("topics.json", {"next_id": 1, "lists": []})
+TEAMS: dict = jload("teams.json", {"next_id": 1, "items": []})
+REMINDERS: dict = jload("reminders.json", {"users": {}})
 
 CONFIG: dict = {
     "admins": [],
@@ -100,6 +105,40 @@ def all_admin_ids() -> set[int]:
     return OWNER_IDS | {int(x) for x in CONFIG.get("admins", [])}
 
 
+def save_hw_logs():
+    HW_LOGS["items"] = HW_LOGS.get("items", [])[:200]
+    jsave("hw_logs.json", HW_LOGS)
+
+
+def record_hw_log(
+    action: str,
+    user_id: int | None,
+    user_name: str,
+    subject: str,
+    deadline: str,
+    text: str,
+    old_subject: str = "",
+    old_deadline: str = "",
+    old_text: str = "",
+) -> None:
+    entry = {
+        "id": f"log_{int(time.time() * 1000)}_{uuid.uuid4().hex[:4]}",
+        "ts": datetime.now(TZ).strftime("%d.%m.%Y %H:%M"),
+        "action": action,
+        "user_id": user_id,
+        "user_name": user_name,
+        "subject": subject,
+        "deadline": deadline,
+        "text": text,
+    }
+    if action == "edit":
+        entry["old_subject"] = old_subject
+        entry["old_deadline"] = old_deadline
+        entry["old_text"] = old_text
+    HW_LOGS.setdefault("items", []).insert(0, entry)
+    save_hw_logs()
+
+
 # ───────────────────────── синхронизация с GitHub (резерв/статика) ─────────────────────────
 
 def build_public_payload() -> dict:
@@ -113,6 +152,9 @@ def build_public_payload() -> dict:
         "cancellations": CANCELS,
         "exams": EXAMS["items"],
         "homework": HOMEWORK["items"],
+        "teachers": TEACHERS["items"],
+        "topic_lists": TOPICS["lists"],
+        "teams": TEAMS["items"],
     }
 
 
@@ -178,6 +220,25 @@ def save_exams():
 def save_hw():
     jsave("homework.json", HOMEWORK)
     trigger_sync()
+
+
+def save_teachers():
+    jsave("teachers.json", TEACHERS)
+    trigger_sync()
+
+
+def save_topics():
+    jsave("topics.json", TOPICS)
+    trigger_sync()
+
+
+def save_teams():
+    jsave("teams.json", TEAMS)
+    trigger_sync()
+
+
+def save_reminders():
+    jsave("reminders.json", REMINDERS)
 
 
 # ───────────────────────── расписание (schedule.json) ─────────────────────────
@@ -283,6 +344,14 @@ def verify_telegram_init_data(init_data: str) -> dict | None:
         return None
 
 
+def format_tg_user(user: dict) -> str:
+    first = str(user.get("first_name", "")).strip()
+    last = str(user.get("last_name", "")).strip()
+    uname = str(user.get("username", "")).strip()
+    full = f"{first} {last}".strip() or f"ID {user.get('id', '')}"
+    return f"{full} (@{uname})" if uname else full
+
+
 @web.middleware
 async def cors_middleware(request: web.Request, handler):
     if request.method == "OPTIONS":
@@ -299,23 +368,37 @@ async def api_get_data(request: web.Request):
     init_data = request.headers.get("X-Telegram-Init-Data", "")
     user = verify_telegram_init_data(init_data)
     uid = int(user["id"]) if user and "id" in user else None
+    is_adm = bool(uid and uid in all_admin_ids())
     payload = build_public_payload()
-    payload["is_admin"] = bool(uid and uid in all_admin_ids())
+    payload["is_admin"] = is_adm
+    payload["user_id"] = uid
+    payload["hw_logs"] = HW_LOGS.get("items", [])[:100] if is_adm else []
+    if uid:
+        rem = REMINDERS["users"].get(str(uid), {"enabled": False, "minutes": 30})
+        payload["reminder"] = {
+            "enabled": bool(rem.get("enabled", False)),
+            "minutes": int(rem.get("minutes", 30)),
+        }
+    else:
+        payload["reminder"] = {"enabled": False, "minutes": 30}
     return web.json_response(payload)
 
 
 async def api_post_hw(request: web.Request):
-    """Редактировать/добавлять/удалять ДЗ могут все пользователи из Telegram."""
+    """Одиночное ДЗ — всем; пакетный лист ДЗ (batch_add) и очистка логов — только админам."""
     user = verify_telegram_init_data(request.headers.get("X-Telegram-Init-Data", ""))
     if user is None:
         return web.json_response({"error": "Открой приложение внутри Telegram"}, status=401)
 
+    uid = int(user["id"]) if "id" in user else None
+    uname = format_tg_user(user)
+    is_adm = bool(uid and uid in all_admin_ids())
     body = await request.json()
     action = body.get("action")
 
     if action == "add":
         subject = str(body.get("subject", "")).strip()[:120]
-        deadline = str(body.get("deadline", "")).strip()[:40]
+        deadline = str(body.get("deadline", "")).strip()[:40] or "скоро"
         text = str(body.get("text", "")).strip()[:1000]
         if not subject or not text:
             return web.json_response({"error": "Заполни предмет и текст"}, status=400)
@@ -324,10 +407,39 @@ async def api_post_hw(request: web.Request):
         HOMEWORK["items"].append({
             "id": f"hw_{hid}",
             "num": hid,
-            "deadline": deadline or "скоро",
+            "deadline": deadline,
             "subject": subject,
             "text": text,
         })
+        save_hw()
+        record_hw_log("add", uid, uname, subject, deadline, text)
+
+    elif action == "batch_add":
+        if not is_adm:
+            return web.json_response({"error": "Лист ДЗ доступен только админам"}, status=403)
+        raw_items = body.get("items", [])
+        added = 0
+        for row in raw_items:
+            if not isinstance(row, dict):
+                continue
+            subject = str(row.get("subject", "")).strip()[:120]
+            deadline = str(row.get("deadline", "")).strip()[:40] or "скоро"
+            text = str(row.get("text", "")).strip()[:1000]
+            if not subject or not text:
+                continue
+            hid = HOMEWORK["next_id"]
+            HOMEWORK["next_id"] += 1
+            HOMEWORK["items"].append({
+                "id": f"hw_{hid}",
+                "num": hid,
+                "deadline": deadline,
+                "subject": subject,
+                "text": text,
+            })
+            record_hw_log("batch_add", uid, uname, subject, deadline, text)
+            added += 1
+        if added == 0:
+            return web.json_response({"error": "Заполни хотя бы одну строку с заданием"}, status=400)
         save_hw()
 
     elif action == "edit":
@@ -339,21 +451,47 @@ async def api_post_hw(request: web.Request):
             return web.json_response({"error": "Заполни предмет и текст"}, status=400)
         for item in HOMEWORK["items"]:
             if item.get("id") == item_id:
+                old_subj = item.get("subject", "")
+                old_dead = item.get("deadline", "")
+                old_txt = item.get("text", "")
+                new_dead = deadline or old_dead or "скоро"
                 item["subject"] = subject
-                item["deadline"] = deadline or item.get("deadline", "скоро")
+                item["deadline"] = new_dead
                 item["text"] = text
+                record_hw_log(
+                    "edit", uid, uname, subject, new_dead, text,
+                    old_subject=old_subj, old_deadline=old_dead, old_text=old_txt,
+                )
                 break
         save_hw()
 
     elif action == "delete":
         item_id = str(body.get("id", ""))
-        HOMEWORK["items"] = [x for x in HOMEWORK["items"] if x.get("id") != item_id]
-        save_hw()
+        target = next((x for x in HOMEWORK["items"] if x.get("id") == item_id), None)
+        if target:
+            HOMEWORK["items"] = [x for x in HOMEWORK["items"] if x.get("id") != item_id]
+            save_hw()
+            record_hw_log(
+                "delete", uid, uname,
+                target.get("subject", ""),
+                target.get("deadline", ""),
+                target.get("text", ""),
+            )
+
+    elif action == "clear_logs":
+        if not is_adm:
+            return web.json_response({"error": "Только админы могут очищать логи"}, status=403)
+        HW_LOGS["items"] = []
+        save_hw_logs()
 
     else:
         return web.json_response({"error": "Неизвестное действие"}, status=400)
 
-    return web.json_response({"ok": True, "homework": HOMEWORK["items"]})
+    return web.json_response({
+        "ok": True,
+        "homework": HOMEWORK["items"],
+        "hw_logs": HW_LOGS.get("items", [])[:100] if is_adm else [],
+    })
 
 
 async def api_upload_file(request: web.Request):
@@ -541,6 +679,232 @@ async def api_post_cancel(request: web.Request):
         return web.json_response({"error": "Неизвестное действие"}, status=400)
 
     return web.json_response({"ok": True, "cancellations": CANCELS})
+
+
+async def api_post_teachers(request: web.Request):
+    """Карточки преподавателей (редактирование только для админов)."""
+    user = verify_telegram_init_data(request.headers.get("X-Telegram-Init-Data", ""))
+    uid = int(user["id"]) if user and "id" in user else None
+    if not uid or uid not in all_admin_ids():
+        return web.json_response({"error": "Только админы могут менять карточки преподавателей"}, status=403)
+
+    body = await request.json()
+    action = body.get("action")
+
+    if action in ("add", "edit"):
+        subject = str(body.get("subject", "")).strip()[:120]
+        name = str(body.get("name", "")).strip()[:150]
+        contacts = str(body.get("contacts", "")).strip()[:200]
+        consultations = str(body.get("consultations", "")).strip()[:250]
+        requirements = str(body.get("requirements", "")).strip()[:1200]
+        if not subject or not name:
+            return web.json_response({"error": "Укажи предмет и ФИО преподавателя"}, status=400)
+
+        if action == "add":
+            tid = TEACHERS["next_id"]
+            TEACHERS["next_id"] += 1
+            TEACHERS["items"].append({
+                "id": f"tch_{tid}",
+                "subject": subject,
+                "name": name,
+                "contacts": contacts,
+                "consultations": consultations,
+                "requirements": requirements,
+            })
+        else:
+            item_id = str(body.get("id", ""))
+            for item in TEACHERS["items"]:
+                if item.get("id") == item_id:
+                    item.update({
+                        "subject": subject,
+                        "name": name,
+                        "contacts": contacts,
+                        "consultations": consultations,
+                        "requirements": requirements,
+                    })
+                    break
+        save_teachers()
+
+    elif action == "delete":
+        item_id = str(body.get("id", ""))
+        TEACHERS["items"] = [x for x in TEACHERS["items"] if x.get("id") != item_id]
+        save_teachers()
+
+    else:
+        return web.json_response({"error": "Неизвестное действие"}, status=400)
+
+    return web.json_response({"ok": True, "teachers": TEACHERS["items"]})
+
+
+async def api_post_topics(request: web.Request):
+    """Разбор тем докладов, рефератов и вариантов."""
+    user = verify_telegram_init_data(request.headers.get("X-Telegram-Init-Data", ""))
+    if user is None or "id" not in user:
+        return web.json_response({"error": "Открой приложение внутри Telegram"}, status=401)
+
+    uid = int(user["id"])
+    uname = format_tg_user(user)
+    is_adm = uid in all_admin_ids()
+    body = await request.json()
+    action = body.get("action")
+
+    if action == "create_list":
+        if not is_adm:
+            return web.json_response({"error": "Создавать списки тем могут только админы"}, status=403)
+        subject = str(body.get("subject", "")).strip()[:120]
+        title = str(body.get("title", "")).strip()[:150]
+        raw_lines = [str(x).strip()[:300] for x in body.get("topics", []) if str(x).strip()]
+        if not subject or not title or not raw_lines:
+            return web.json_response({"error": "Заполни предмет, название и список тем"}, status=400)
+
+        lid = TOPICS["next_id"]
+        TOPICS["next_id"] += 1
+        items = [
+            {"idx": i + 1, "text": line, "user_id": None, "user_name": ""}
+            for i, line in enumerate(raw_lines)
+        ]
+        TOPICS["lists"].append({
+            "id": f"tpl_{lid}",
+            "subject": subject,
+            "title": title,
+            "items": items,
+        })
+        save_topics()
+
+    elif action == "delete_list":
+        if not is_adm:
+            return web.json_response({"error": "Удалять списки могут только админы"}, status=403)
+        list_id = str(body.get("list_id", ""))
+        TOPICS["lists"] = [x for x in TOPICS["lists"] if x.get("id") != list_id]
+        save_topics()
+
+    elif action == "claim":
+        list_id = str(body.get("list_id", ""))
+        idx = int(body.get("idx", 0))
+        target_list = next((x for x in TOPICS["lists"] if x.get("id") == list_id), None)
+        if not target_list:
+            return web.json_response({"error": "Список не найден"}, status=404)
+        item = next((t for t in target_list["items"] if t.get("idx") == idx), None)
+        if not item:
+            return web.json_response({"error": "Тема не найдена"}, status=404)
+        if item.get("user_id") and item.get("user_id") != uid:
+            return web.json_response({"error": f"Уже занято: {item.get('user_name')}"}, status=409)
+        item["user_id"] = uid
+        item["user_name"] = uname
+        save_topics()
+
+    elif action == "unclaim":
+        list_id = str(body.get("list_id", ""))
+        idx = int(body.get("idx", 0))
+        target_list = next((x for x in TOPICS["lists"] if x.get("id") == list_id), None)
+        if not target_list:
+            return web.json_response({"error": "Список не найден"}, status=404)
+        item = next((t for t in target_list["items"] if t.get("idx") == idx), None)
+        if not item:
+            return web.json_response({"error": "Тема не найдена"}, status=404)
+        if item.get("user_id") != uid and not is_adm:
+            return web.json_response({"error": "Можно снять только свою бронь"}, status=403)
+        item["user_id"] = None
+        item["user_name"] = ""
+        save_topics()
+
+    else:
+        return web.json_response({"error": "Неизвестное действие"}, status=400)
+
+    return web.json_response({"ok": True, "topic_lists": TOPICS["lists"]})
+
+
+async def api_post_teams(request: web.Request):
+    """Поиск напарников в бригады для лабораторных."""
+    user = verify_telegram_init_data(request.headers.get("X-Telegram-Init-Data", ""))
+    if user is None or "id" not in user:
+        return web.json_response({"error": "Открой приложение внутри Telegram"}, status=401)
+
+    uid = int(user["id"])
+    uname = format_tg_user(user)
+    is_adm = uid in all_admin_ids()
+    body = await request.json()
+    action = body.get("action")
+
+    if action == "create":
+        subject = str(body.get("subject", "")).strip()[:120]
+        title = str(body.get("title", "")).strip()[:200]
+        max_size = max(2, min(8, int(body.get("max_size", 3))))
+        if not subject or not title:
+            return web.json_response({"error": "Укажи предмет и описание бригады"}, status=400)
+
+        tmid = TEAMS["next_id"]
+        TEAMS["next_id"] += 1
+        TEAMS["items"].insert(0, {
+            "id": f"tm_{tmid}",
+            "subject": subject,
+            "title": title,
+            "max_size": max_size,
+            "author_id": uid,
+            "members": [{"id": uid, "name": uname}],
+        })
+        save_teams()
+
+    elif action == "join":
+        team_id = str(body.get("id", ""))
+        team = next((x for x in TEAMS["items"] if x.get("id") == team_id), None)
+        if not team:
+            return web.json_response({"error": "Бригада не найдена"}, status=404)
+        members = team.setdefault("members", [])
+        if any(m.get("id") == uid for m in members):
+            return web.json_response({"ok": True, "teams": TEAMS["items"]})
+        if len(members) >= int(team.get("max_size", 3)):
+            return web.json_response({"error": "Все места в бригаде уже заняты"}, status=409)
+        members.append({"id": uid, "name": uname})
+        save_teams()
+
+    elif action == "leave":
+        team_id = str(body.get("id", ""))
+        team = next((x for x in TEAMS["items"] if x.get("id") == team_id), None)
+        if team:
+            team["members"] = [m for m in team.get("members", []) if m.get("id") != uid]
+            if not team["members"]:
+                TEAMS["items"] = [x for x in TEAMS["items"] if x.get("id") != team_id]
+            save_teams()
+
+    elif action == "delete":
+        team_id = str(body.get("id", ""))
+        team = next((x for x in TEAMS["items"] if x.get("id") == team_id), None)
+        if not team:
+            return web.json_response({"error": "Бригада не найдена"}, status=404)
+        if team.get("author_id") != uid and not is_adm:
+            return web.json_response({"error": "Удалить бригаду может автор или админ"}, status=403)
+        TEAMS["items"] = [x for x in TEAMS["items"] if x.get("id") != team_id]
+        save_teams()
+
+    else:
+        return web.json_response({"error": "Неизвестное действие"}, status=400)
+
+    return web.json_response({"ok": True, "teams": TEAMS["items"]})
+
+
+async def api_post_reminder(request: web.Request):
+    """Умное напоминание перед первой парой (для всех пользователей и админов)."""
+    user = verify_telegram_init_data(request.headers.get("X-Telegram-Init-Data", ""))
+    if user is None or "id" not in user:
+        return web.json_response({"error": "Открой приложение внутри Telegram"}, status=401)
+
+    uid_str = str(int(user["id"]))
+    body = await request.json()
+    enabled = bool(body.get("enabled", False))
+    minutes = max(5, min(120, int(body.get("minutes", 30))))
+
+    existing = REMINDERS["users"].get(uid_str, {})
+    REMINDERS["users"][uid_str] = {
+        "enabled": enabled,
+        "minutes": minutes,
+        "last_sent": existing.get("last_sent", ""),
+    }
+    save_reminders()
+    return web.json_response({
+        "ok": True,
+        "reminder": {"enabled": enabled, "minutes": minutes}
+    })
 
 
 # ───────────────────────── четность недели ─────────────────────────
@@ -975,6 +1339,7 @@ def parse_parity(s: str):
 HELP_TEXT = (
     "<b>Команды для всех</b>\n"
     "/schedule — кнопки с расписанием и Mini App\n"
+    "/remind <code>[минуты|off]</code> — умное напоминание перед первой парой\n"
     "/hw <code>ДД.ММ Предмет | Текст</code> — добавить ДЗ\n"
     "/list — заметки и дедлайны\n"
     "/myid — твой Telegram ID\n\n"
@@ -996,8 +1361,69 @@ HELP_TEXT = (
 
 
 @dp.message(Command("start", "schedule"))
-async def cmd_schedule(message: Message):
+async def cmd_schedule(message: Message, command: CommandObject):
+    arg = (command.args or "").strip().lower()
+    if arg == "remind":
+        uid_str = str(message.from_user.id)
+        cur = REMINDERS["users"].get(uid_str, {"enabled": False, "minutes": 30})
+        cur["enabled"] = True
+        cur.setdefault("minutes", 30)
+        cur.setdefault("last_sent", "")
+        REMINDERS["users"][uid_str] = cur
+        save_reminders()
+        await retry(lambda: message.answer(
+            f"⏰ Умное напоминание включено: за <b>{cur['minutes']} мин</b> до первой неотменённой пары.\n"
+            "Изменить время или отключить можно в Mini App (вкладка Настройки) или командой <code>/remind 20</code> / <code>/remind off</code>.",
+            parse_mode=ParseMode.HTML,
+        ))
+        return
     await retry(lambda: message.answer("Выбери, что показать:", reply_markup=keyboard(None)))
+
+
+@dp.message(Command("remind"))
+async def cmd_remind(message: Message, command: CommandObject):
+    uid_str = str(message.from_user.id)
+    cur = REMINDERS["users"].get(uid_str, {"enabled": False, "minutes": 30, "last_sent": ""})
+    arg = (command.args or "").strip().lower()
+
+    if not arg:
+        state = f"включено (за {cur['minutes']} мин до первой пары)" if cur.get("enabled") else "выключено"
+        await retry(lambda: message.answer(
+            f"⏰ Личное умное напоминание: <b>{state}</b>.\n"
+            "Включить: <code>/remind 30</code> (от 5 до 120 мин)\n"
+            "Выключить: <code>/remind off</code>",
+            parse_mode=ParseMode.HTML,
+        ))
+        return
+
+    if arg in ("off", "выкл", "0"):
+        cur["enabled"] = False
+        REMINDERS["users"][uid_str] = cur
+        save_reminders()
+        await retry(lambda: message.answer("🔕 Умное напоминание перед первой парой выключено."))
+        return
+
+    if arg in ("on", "вкл"):
+        cur["enabled"] = True
+        REMINDERS["users"][uid_str] = cur
+        save_reminders()
+        await retry(lambda: message.answer(
+            f"⏰ Умное напоминание включено (за {cur['minutes']} мин до первой пары)."
+        ))
+        return
+
+    if arg.isdigit() and 5 <= int(arg) <= 120:
+        cur["enabled"] = True
+        cur["minutes"] = int(arg)
+        REMINDERS["users"][uid_str] = cur
+        save_reminders()
+        await retry(lambda: message.answer(
+            f"⏰ Напоминание включено: за <b>{cur['minutes']} мин</b> до первой неотменённой пары дня.",
+            parse_mode=ParseMode.HTML,
+        ))
+        return
+
+    await retry(lambda: message.answer("Формат: <code>/remind 30</code> (от 5 до 120 мин) или <code>/remind off</code>", parse_mode=ParseMode.HTML))
 
 
 @dp.message(Command("help"))
@@ -1048,6 +1474,9 @@ async def cmd_hw(message: Message, command: CommandObject):
         "id": f"hw_{hid}", "num": hid, "deadline": deadline, "subject": subject, "text": text
     })
     save_hw()
+    u = message.from_user
+    uname = f"{u.full_name} (@{u.username})" if u and u.username else (u.full_name if u else "Telegram")
+    record_hw_log("add", u.id if u else None, uname, subject, deadline, text)
     await retry(lambda: message.answer(
         f"✅ ДЗ <code>#{hid}</code> добавлено ({html.escape(subject)}, до {html.escape(deadline)}).",
         parse_mode=ParseMode.HTML))
@@ -1062,12 +1491,15 @@ async def cmd_delhw(message: Message, command: CommandObject):
         await retry(lambda: message.answer("Формат: /delhw <code>номер</code>", parse_mode=ParseMode.HTML))
         return
     hid = int(arg)
-    before = len(HOMEWORK["items"])
-    HOMEWORK["items"] = [x for x in HOMEWORK["items"] if x.get("num") != hid]
-    if len(HOMEWORK["items"]) == before:
+    target = next((x for x in HOMEWORK["items"] if x.get("num") == hid), None)
+    if not target:
         await retry(lambda: message.answer(f"ДЗ #{hid} не найдено."))
         return
+    HOMEWORK["items"] = [x for x in HOMEWORK["items"] if x.get("num") != hid]
     save_hw()
+    u = message.from_user
+    uname = f"{u.full_name} (@{u.username})" if u and u.username else (u.full_name if u else "Telegram")
+    record_hw_log("delete", u.id if u else None, uname, target.get("subject", ""), target.get("deadline", ""), target.get("text", ""))
     await retry(lambda: message.answer(f"🗑 ДЗ #{hid} удалено."))
 
 
@@ -1461,7 +1893,7 @@ async def receive_reason(message: Message):
     await post(message.bot, tchat, tthread, note)
 
 
-# ───────────────────────── утренняя сводка ─────────────────────────
+# ───────────────────────── утренняя сводка и умные напоминания ─────────────────────────
 
 async def morning_tick(bot: Bot):
     now = datetime.now(TZ)
@@ -1483,12 +1915,57 @@ async def morning_tick(bot: Bot):
         await post(bot, b["chat"], b["thread"], text)
 
 
-async def morning_loop(bot: Bot):
+async def smart_reminders_tick(bot: Bot):
+    """Умное напоминание перед первой неотменённой парой для всех подписчиков и админов."""
+    now = datetime.now(TZ)
+    today = now.date()
+    lessons = lessons_on(today)
+    if not lessons:
+        return
+
+    active = [x for x in lessons if cancel_reason(x[0]) is None]
+    if not active:
+        return
+
+    first_start, _, first_name, first_room = active[0]
+    earlier_cancelled = lessons[0][0] < first_start
+    changed = False
+
+    for uid_str, cfg in list(REMINDERS.get("users", {}).items()):
+        if not cfg.get("enabled") or cfg.get("last_sent") == today.isoformat():
+            continue
+        mins = int(cfg.get("minutes", 30))
+        trigger_dt = first_start - timedelta(minutes=mins)
+        if trigger_dt <= now < first_start:
+            cfg["last_sent"] = today.isoformat()
+            changed = True
+            room_part = f" · ауд. {html.escape(first_room)}" if first_room else ""
+            msg_text = (
+                f"⏰ <b>Напоминание перед первой парой!</b>\n"
+                f"Через {mins} мин (в <b>{first_start:%H:%M}</b>): "
+                f"<b>{html.escape(first_name)}</b>{room_part}\n"
+                f"Неделя: {week_title(today)}"
+            )
+            if earlier_cancelled:
+                msg_text += f"\nℹ️ <i>Ранние пары сегодня отменены, поэтому старт к {first_start:%H:%M}.</i>"
+            try:
+                await bot.send_message(int(uid_str), msg_text, parse_mode=ParseMode.HTML)
+            except TelegramForbiddenError:
+                pass
+            except Exception:
+                logging.exception("Ошибка отправки умного напоминания пользователю %s", uid_str)
+
+    if changed:
+        save_reminders()
+
+
+async def scheduler_loop(bot: Bot):
     while True:
         try:
             await morning_tick(bot)
+            await smart_reminders_tick(bot)
         except Exception:
-            logging.exception("Ошибка утренней сводки")
+            logging.exception("Ошибка планировщика")
         await asyncio.sleep(30)
 
 
@@ -1505,6 +1982,10 @@ async def main():
     app.router.add_post("/api/hw", api_post_hw)
     app.router.add_post("/api/exams", api_post_exams)
     app.router.add_post("/api/cancel", api_post_cancel)
+    app.router.add_post("/api/teachers", api_post_teachers)
+    app.router.add_post("/api/topics", api_post_topics)
+    app.router.add_post("/api/teams", api_post_teams)
+    app.router.add_post("/api/reminder", api_post_reminder)
     app.router.add_post("/api/upload", api_upload_file)
     app.router.add_get("/files/{filename}", api_serve_file)
     runner = web.AppRunner(app)
@@ -1513,7 +1994,7 @@ async def main():
     await site.start()
     logging.info("Mini App API запущен на порту %s", API_PORT)
 
-    task = asyncio.create_task(morning_loop(bot))
+    task = asyncio.create_task(scheduler_loop(bot))
     try:
         await dp.start_polling(bot)
     finally:
