@@ -46,6 +46,7 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.getenv("DATA_DIR") or APP_DIR
 UPLOADS_DIR = os.path.join(DATA_DIR, "uploads")
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 МБ
+ALLOWED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif"}
 os.makedirs(DATA_DIR, exist_ok=True)
 os.makedirs(UPLOADS_DIR, exist_ok=True)
 
@@ -55,6 +56,13 @@ MAX_DAYS = 14
 
 DAYS = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"]
 DAYS_SHORT = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+
+NOTE_TAG_META = {
+    "test": ("🔥", "Контрольная"),
+    "deadline": ("⏰", "Сдача"),
+    "important": ("📌", "Важно"),
+    "note": ("📝", "Заметка"),
+}
 
 BOT_INSTANCE: Bot | None = None
 
@@ -85,6 +93,8 @@ HW_LOGS: dict = jload("hw_logs.json", {"items": []})
 TEACHERS: dict = jload("teachers.json", {"next_id": 1, "items": []})
 TOPICS: dict = jload("topics.json", {"next_id": 1, "lists": []})
 TEAMS: dict = jload("teams.json", {"next_id": 1, "items": []})
+LECTURES: dict = jload("lectures.json", {"next_id": 1, "items": []})
+LESSON_NOTES: dict = jload("lesson_notes.json", {"next_id": 1, "by_key": {}})
 
 CONFIG: dict = {
     "admins": [],
@@ -138,6 +148,29 @@ def record_hw_log(
     save_hw_logs()
 
 
+def _is_file_referenced(stored_name: str) -> bool:
+    for ex in EXAMS.get("items", []):
+        if any(f.get("stored") == stored_name for f in ex.get("files", [])):
+            return True
+    for lec in LECTURES.get("items", []):
+        if any(p.get("stored") == stored_name for p in lec.get("photos", [])):
+            return True
+    return False
+
+
+def _cleanup_unused_files(stored_names: list[str]) -> None:
+    for name in stored_names:
+        base = os.path.basename(str(name or ""))
+        if not base or _is_file_referenced(base):
+            continue
+        path = os.path.join(UPLOADS_DIR, base)
+        try:
+            if os.path.isfile(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+
 # ───────────────────────── синхронизация с GitHub (резерв/статика) ─────────────────────────
 
 def build_public_payload() -> dict:
@@ -149,11 +182,13 @@ def build_public_payload() -> dict:
             for k, days in SCHEDULE.items()
         },
         "cancellations": CANCELS,
+        "lesson_notes": LESSON_NOTES.get("by_key", {}),
         "exams": EXAMS["items"],
         "homework": HOMEWORK["items"],
         "teachers": TEACHERS["items"],
         "topic_lists": TOPICS["lists"],
         "teams": TEAMS["items"],
+        "lectures": LECTURES["items"],
     }
 
 
@@ -233,6 +268,16 @@ def save_topics():
 
 def save_teams():
     jsave("teams.json", TEAMS)
+    trigger_sync()
+
+
+def save_lectures():
+    jsave("lectures.json", LECTURES)
+    trigger_sync()
+
+
+def save_lesson_notes():
+    jsave("lesson_notes.json", LESSON_NOTES)
     trigger_sync()
 
 
@@ -482,11 +527,17 @@ async def api_post_hw(request: web.Request):
 
 
 async def api_upload_file(request: web.Request):
-    """Загрузка файлов к зачётам (только для админов)."""
+    """Загрузка файлов: к зачётам — только админы; фото лекций (?scope=lecture) — все участники."""
     user = verify_telegram_init_data(request.headers.get("X-Telegram-Init-Data", ""))
     uid = int(user["id"]) if user and "id" in user else None
-    if not uid or uid not in all_admin_ids():
-        return web.json_response({"error": "Только админы могут загружать файлы"}, status=403)
+    scope = request.query.get("scope", "exam")
+
+    if scope == "lecture":
+        if not uid:
+            return web.json_response({"error": "Открой приложение внутри Telegram"}, status=401)
+    else:
+        if not uid or uid not in all_admin_ids():
+            return web.json_response({"error": "Только админы могут загружать файлы"}, status=403)
 
     reader = await request.multipart()
     field = await reader.next()
@@ -495,7 +546,15 @@ async def api_upload_file(request: web.Request):
 
     orig_name = os.path.basename(field.filename or "file").strip() or "file"
     _, ext = os.path.splitext(orig_name)
-    safe_ext = re.sub(r"[^a-zA-Z0-9.]", "", ext)[:10]
+    safe_ext = re.sub(r"[^a-zA-Z0-9.]", "", ext).lower()[:10]
+
+    if scope == "lecture":
+        ctype = (field.headers.get("Content-Type") or "").lower()
+        if safe_ext not in ALLOWED_IMAGE_EXTS and not ctype.startswith("image/"):
+            return web.json_response({"error": "Для лекций можно загружать только изображения"}, status=400)
+        if not safe_ext:
+            safe_ext = ".jpg"
+
     stored_name = f"{int(time.time())}_{uuid.uuid4().hex[:8]}{safe_ext}"
     dest_path = os.path.join(UPLOADS_DIR, stored_name)
 
@@ -539,6 +598,7 @@ async def api_serve_file(request: web.Request):
         headers={
             "Content-Type": mime_type,
             "Content-Disposition": f"inline; filename*=UTF-8''{encoded_name}",
+            "Cache-Control": "public, max-age=604800",
         },
     )
 
@@ -666,6 +726,234 @@ async def api_post_cancel(request: web.Request):
         return web.json_response({"error": "Неизвестное действие"}, status=400)
 
     return web.json_response({"ok": True, "cancellations": CANCELS})
+
+
+async def api_post_lesson_notes(request: web.Request):
+    """Заметки к конкретным парам (контрольная, сдача, важное) — добавлять может любой студент."""
+    user = verify_telegram_init_data(request.headers.get("X-Telegram-Init-Data", ""))
+    if user is None or "id" not in user:
+        return web.json_response({"error": "Открой приложение внутри Telegram"}, status=401)
+
+    uid = int(user["id"])
+    uname = format_tg_user(user)
+    is_adm = uid in all_admin_ids()
+    body = await request.json()
+    action = body.get("action")
+
+    iso_date = str(body.get("date", "")).strip()[:20]
+    time_str = str(body.get("time", "")).strip()[:10]
+    if not iso_date or not time_str:
+        return web.json_response({"error": "Не указана дата или время пары"}, status=400)
+
+    key = f"{iso_date}|{time_str}"
+    by_key = LESSON_NOTES.setdefault("by_key", {})
+
+    if action == "add":
+        text = str(body.get("text", "")).strip()[:300]
+        tag = str(body.get("tag", "note")).strip()
+        subject = str(body.get("subject", "")).strip()[:120]
+        notify = bool(body.get("notify", False))
+        if tag not in NOTE_TAG_META:
+            tag = "note"
+        if not text:
+            return web.json_response({"error": "Напиши текст заметки"}, status=400)
+
+        nid = LESSON_NOTES.get("next_id", 1)
+        LESSON_NOTES["next_id"] = nid + 1
+        note_obj = {
+            "id": f"ln_{nid}",
+            "tag": tag,
+            "text": text,
+            "author_id": uid,
+            "author_name": uname,
+            "created_at": datetime.now(TZ).strftime("%d.%m %H:%M"),
+        }
+        by_key.setdefault(key, []).append(note_obj)
+        save_lesson_notes()
+
+        if notify and is_adm and BOT_INSTANCE and CONFIG.get("bound"):
+            b = CONFIG["bound"]
+            icon, tag_label = NOTE_TAG_META[tag]
+            try:
+                d = date.fromisoformat(iso_date)
+                date_label = f"{DAYS_SHORT[d.weekday()]} {d:%d.%m}"
+            except ValueError:
+                date_label = iso_date
+            subj_part = f" · {subject}" if subject else ""
+            await post(
+                BOT_INSTANCE,
+                b["chat"],
+                b["thread"],
+                f"{icon} <b>{tag_label} на паре</b>\n"
+                f"{date_label}, {html.escape(time_str + subj_part)}\n"
+                f"{html.escape(text)}",
+            )
+
+    elif action == "edit":
+        note_id = str(body.get("id", ""))
+        text = str(body.get("text", "")).strip()[:300]
+        tag = str(body.get("tag", "note")).strip()
+        if tag not in NOTE_TAG_META:
+            tag = "note"
+        if not text:
+            return web.json_response({"error": "Напиши текст заметки"}, status=400)
+
+        notes = by_key.get(key, [])
+        target = next((n for n in notes if n.get("id") == note_id), None)
+        if not target:
+            return web.json_response({"error": "Заметка не найдена"}, status=404)
+        if target.get("author_id") != uid and not is_adm:
+            return web.json_response({"error": "Редактировать заметку может автор или админ"}, status=403)
+        target["tag"] = tag
+        target["text"] = text
+        save_lesson_notes()
+
+    elif action == "delete":
+        note_id = str(body.get("id", ""))
+        notes = by_key.get(key, [])
+        target = next((n for n in notes if n.get("id") == note_id), None)
+        if not target:
+            return web.json_response({"error": "Заметка не найдена"}, status=404)
+        if target.get("author_id") != uid and not is_adm:
+            return web.json_response({"error": "Удалить заметку может автор или админ"}, status=403)
+        new_notes = [n for n in notes if n.get("id") != note_id]
+        if new_notes:
+            by_key[key] = new_notes
+        else:
+            by_key.pop(key, None)
+        save_lesson_notes()
+
+    else:
+        return web.json_response({"error": "Неизвестное действие"}, status=400)
+
+    return web.json_response({"ok": True, "lesson_notes": by_key})
+
+
+def _sanitize_photos(raw_photos) -> list[dict]:
+    out = []
+    for p in (raw_photos or [])[:50]:
+        if not isinstance(p, dict) or not p.get("stored"):
+            continue
+        out.append({
+            "name": str(p.get("name", "photo.jpg"))[:120],
+            "stored": os.path.basename(str(p.get("stored", ""))),
+            "size": int(p.get("size", 0)),
+        })
+    return out
+
+
+async def api_post_lectures(request: web.Request):
+    """Папки с фотками лекций: добавлять и докидывать фото может любой из группы."""
+    user = verify_telegram_init_data(request.headers.get("X-Telegram-Init-Data", ""))
+    if user is None or "id" not in user:
+        return web.json_response({"error": "Открой приложение внутри Telegram"}, status=401)
+
+    uid = int(user["id"])
+    uname = format_tg_user(user)
+    is_adm = uid in all_admin_ids()
+    body = await request.json()
+    action = body.get("action")
+
+    if action == "add":
+        subject = str(body.get("subject", "")).strip()[:120]
+        title = str(body.get("title", "")).strip()[:150]
+        lec_date = str(body.get("date", "")).strip()[:20] or datetime.now(TZ).date().isoformat()
+        note = str(body.get("note", "")).strip()[:500]
+        photos = _sanitize_photos(body.get("photos", []))
+
+        if not subject or not title:
+            return web.json_response({"error": "Укажи предмет и подпись лекции"}, status=400)
+        if not photos:
+            return web.json_response({"error": "Добавь хотя бы одно фото лекции"}, status=400)
+
+        lid = LECTURES.get("next_id", 1)
+        LECTURES["next_id"] = lid + 1
+        LECTURES["items"].insert(0, {
+            "id": f"lec_{lid}",
+            "subject": subject,
+            "title": title,
+            "date": lec_date,
+            "note": note,
+            "author_id": uid,
+            "author_name": uname,
+            "created_at": datetime.now(TZ).strftime("%d.%m.%Y %H:%M"),
+            "photos": photos,
+        })
+        save_lectures()
+
+    elif action == "edit":
+        item_id = str(body.get("id", ""))
+        target = next((x for x in LECTURES["items"] if x.get("id") == item_id), None)
+        if not target:
+            return web.json_response({"error": "Лекция не найдена"}, status=404)
+        if target.get("author_id") != uid and not is_adm:
+            return web.json_response({"error": "Редактировать лекцию может автор или админ"}, status=403)
+
+        subject = str(body.get("subject", "")).strip()[:120]
+        title = str(body.get("title", "")).strip()[:150]
+        lec_date = str(body.get("date", "")).strip()[:20] or target.get("date", "")
+        note = str(body.get("note", "")).strip()[:500]
+        if not subject or not title:
+            return web.json_response({"error": "Укажи предмет и подпись лекции"}, status=400)
+
+        old_stored = [p.get("stored", "") for p in target.get("photos", [])]
+        new_photos = _sanitize_photos(body.get("photos")) if "photos" in body else target.get("photos", [])
+        if not new_photos:
+            return web.json_response({"error": "В лекции должно остаться хотя бы одно фото"}, status=400)
+
+        target["subject"] = subject
+        target["title"] = title
+        target["date"] = lec_date
+        target["note"] = note
+        target["photos"] = new_photos
+        save_lectures()
+
+        new_stored = {p.get("stored", "") for p in new_photos}
+        removed = [s for s in old_stored if s and s not in new_stored]
+        _cleanup_unused_files(removed)
+
+    elif action == "add_photos":
+        item_id = str(body.get("id", ""))
+        target = next((x for x in LECTURES["items"] if x.get("id") == item_id), None)
+        if not target:
+            return web.json_response({"error": "Лекция не найдена"}, status=404)
+        new_photos = _sanitize_photos(body.get("photos", []))
+        if not new_photos:
+            return web.json_response({"error": "Фото не переданы"}, status=400)
+        existing = target.setdefault("photos", [])
+        if len(existing) + len(new_photos) > 50:
+            return web.json_response({"error": "Максимум 50 фото в одной лекции"}, status=400)
+        existing.extend(new_photos)
+        save_lectures()
+
+    elif action == "delete_photo":
+        item_id = str(body.get("id", ""))
+        stored = os.path.basename(str(body.get("stored", "")))
+        target = next((x for x in LECTURES["items"] if x.get("id") == item_id), None)
+        if not target:
+            return web.json_response({"error": "Лекция не найдена"}, status=404)
+        if target.get("author_id") != uid and not is_adm:
+            return web.json_response({"error": "Удалять фото может автор лекции или админ"}, status=403)
+        target["photos"] = [p for p in target.get("photos", []) if p.get("stored") != stored]
+        save_lectures()
+        _cleanup_unused_files([stored])
+
+    elif action == "delete":
+        item_id = str(body.get("id", ""))
+        target = next((x for x in LECTURES["items"] if x.get("id") == item_id), None)
+        if not target:
+            return web.json_response({"error": "Лекция не найдена"}, status=404)
+        if target.get("author_id") != uid and not is_adm:
+            return web.json_response({"error": "Удалить лекцию может автор или админ"}, status=403)
+        removed_files = [p.get("stored", "") for p in target.get("photos", [])]
+        LECTURES["items"] = [x for x in LECTURES["items"] if x.get("id") != item_id]
+        save_lectures()
+        _cleanup_unused_files(removed_files)
+
+    else:
+        return web.json_response({"error": "Неизвестное действие"}, status=400)
+
+    return web.json_response({"ok": True, "lectures": LECTURES["items"]})
 
 
 async def api_post_teachers(request: web.Request):
@@ -930,7 +1218,7 @@ def week_title(d: date) -> str:
     return "чётная (знаменатель)" if is_even_week(d) else "нечётная (числитель)"
 
 
-# ───────────────────────── пары, отмены, события ─────────────────────────
+# ───────────────────────── пары, отмены, заметки, события ─────────────────────────
 
 def lessons_on(d: date):
     out = []
@@ -949,6 +1237,10 @@ def cancel_reason(start: datetime):
     return CANCELS.get(ckey(start))
 
 
+def lesson_notes_for(start: datetime) -> list[dict]:
+    return LESSON_NOTES.get("by_key", {}).get(ckey(start), [])
+
+
 def fmt(start, name, room) -> str:
     room_part = f" · {room}" if room else ""
     return f"{start:%H:%M} {name}{room_part}"
@@ -960,8 +1252,19 @@ def line(item, mark: str = "") -> str:
     reason = cancel_reason(s)
     if reason is not None:
         tail = f" — <i>{html.escape(reason)}</i>" if reason else " — <i>отменена</i>"
-        return f"❌ <s>{text}</s>{tail}"
-    return f"{mark + ' ' if mark else ''}{text}"
+        base = f"❌ <s>{text}</s>{tail}"
+    else:
+        base = f"{mark + ' ' if mark else ''}{text}"
+
+    notes = lesson_notes_for(s)
+    if notes:
+        note_lines = []
+        for nt in notes:
+            icon, label = NOTE_TAG_META.get(nt.get("tag", "note"), ("📝", "Заметка"))
+            prefix = f"<b>{label}:</b> " if nt.get("tag") != "note" else ""
+            note_lines.append(f"   └ {icon} {prefix}{html.escape(nt.get('text', ''))}")
+        return base + "\n" + "\n".join(note_lines)
+    return base
 
 
 def events_on(d: date) -> list:
@@ -1878,6 +2181,8 @@ async def main():
     app.router.add_post("/api/hw", api_post_hw)
     app.router.add_post("/api/exams", api_post_exams)
     app.router.add_post("/api/cancel", api_post_cancel)
+    app.router.add_post("/api/lesson_notes", api_post_lesson_notes)
+    app.router.add_post("/api/lectures", api_post_lectures)
     app.router.add_post("/api/teachers", api_post_teachers)
     app.router.add_post("/api/topics", api_post_topics)
     app.router.add_post("/api/teams", api_post_teams)
