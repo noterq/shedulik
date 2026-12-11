@@ -46,7 +46,6 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.getenv("DATA_DIR") or APP_DIR
 UPLOADS_DIR = os.path.join(DATA_DIR, "uploads")
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 МБ
-ALLOWED_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".heif"}
 os.makedirs(DATA_DIR, exist_ok=True)
 os.makedirs(UPLOADS_DIR, exist_ok=True)
 
@@ -148,12 +147,20 @@ def record_hw_log(
     save_hw_logs()
 
 
+def _item_files(item: dict) -> list[dict]:
+    if isinstance(item.get("files"), list):
+        return item["files"]
+    if isinstance(item.get("photos"), list):
+        return item["photos"]
+    return []
+
+
 def _is_file_referenced(stored_name: str) -> bool:
     for ex in EXAMS.get("items", []):
         if any(f.get("stored") == stored_name for f in ex.get("files", [])):
             return True
     for lec in LECTURES.get("items", []):
-        if any(p.get("stored") == stored_name for p in lec.get("photos", [])):
+        if any(f.get("stored") == stored_name for f in _item_files(lec)):
             return True
     return False
 
@@ -527,12 +534,12 @@ async def api_post_hw(request: web.Request):
 
 
 async def api_upload_file(request: web.Request):
-    """Загрузка файлов: к зачётам — только админы; фото лекций (?scope=lecture) — все участники."""
+    """Загрузка файлов: к зачётам — только админы; материалы (?scope=material|lecture) — все участники (любые типы)."""
     user = verify_telegram_init_data(request.headers.get("X-Telegram-Init-Data", ""))
     uid = int(user["id"]) if user and "id" in user else None
     scope = request.query.get("scope", "exam")
 
-    if scope == "lecture":
+    if scope in ("lecture", "material"):
         if not uid:
             return web.json_response({"error": "Открой приложение внутри Telegram"}, status=401)
     else:
@@ -547,13 +554,6 @@ async def api_upload_file(request: web.Request):
     orig_name = os.path.basename(field.filename or "file").strip() or "file"
     _, ext = os.path.splitext(orig_name)
     safe_ext = re.sub(r"[^a-zA-Z0-9.]", "", ext).lower()[:10]
-
-    if scope == "lecture":
-        ctype = (field.headers.get("Content-Type") or "").lower()
-        if safe_ext not in ALLOWED_IMAGE_EXTS and not ctype.startswith("image/"):
-            return web.json_response({"error": "Для лекций можно загружать только изображения"}, status=400)
-        if not safe_ext:
-            safe_ext = ".jpg"
 
     stored_name = f"{int(time.time())}_{uuid.uuid4().hex[:8]}{safe_ext}"
     dest_path = os.path.join(UPLOADS_DIR, stored_name)
@@ -829,13 +829,13 @@ async def api_post_lesson_notes(request: web.Request):
     return web.json_response({"ok": True, "lesson_notes": by_key})
 
 
-def _sanitize_photos(raw_photos) -> list[dict]:
+def _sanitize_files(raw_files) -> list[dict]:
     out = []
-    for p in (raw_photos or [])[:50]:
+    for p in (raw_files or [])[:50]:
         if not isinstance(p, dict) or not p.get("stored"):
             continue
         out.append({
-            "name": str(p.get("name", "photo.jpg"))[:120],
+            "name": str(p.get("name", "file"))[:120],
             "stored": os.path.basename(str(p.get("stored", ""))),
             "size": int(p.get("size", 0)),
         })
@@ -843,7 +843,7 @@ def _sanitize_photos(raw_photos) -> list[dict]:
 
 
 async def api_post_lectures(request: web.Request):
-    """Папки с фотками лекций: добавлять и докидывать фото может любой из группы."""
+    """Папки с материалами (фото и любые файлы): добавлять и докидывать может любой из группы."""
     user = verify_telegram_init_data(request.headers.get("X-Telegram-Init-Data", ""))
     if user is None or "id" not in user:
         return web.json_response({"error": "Открой приложение внутри Telegram"}, status=401)
@@ -859,12 +859,12 @@ async def api_post_lectures(request: web.Request):
         title = str(body.get("title", "")).strip()[:150]
         lec_date = str(body.get("date", "")).strip()[:20] or datetime.now(TZ).date().isoformat()
         note = str(body.get("note", "")).strip()[:500]
-        photos = _sanitize_photos(body.get("photos", []))
+        files = _sanitize_files(body.get("files") if "files" in body else body.get("photos", []))
 
         if not subject or not title:
-            return web.json_response({"error": "Укажи предмет и подпись лекции"}, status=400)
-        if not photos:
-            return web.json_response({"error": "Добавь хотя бы одно фото лекции"}, status=400)
+            return web.json_response({"error": "Укажи предмет и название материала"}, status=400)
+        if not files:
+            return web.json_response({"error": "Добавь хотя бы один файл"}, status=400)
 
         lid = LECTURES.get("next_id", 1)
         LECTURES["next_id"] = lid + 1
@@ -877,7 +877,7 @@ async def api_post_lectures(request: web.Request):
             "author_id": uid,
             "author_name": uname,
             "created_at": datetime.now(TZ).strftime("%d.%m.%Y %H:%M"),
-            "photos": photos,
+            "files": files,
         })
         save_lectures()
 
@@ -885,56 +885,66 @@ async def api_post_lectures(request: web.Request):
         item_id = str(body.get("id", ""))
         target = next((x for x in LECTURES["items"] if x.get("id") == item_id), None)
         if not target:
-            return web.json_response({"error": "Лекция не найдена"}, status=404)
+            return web.json_response({"error": "Материал не найден"}, status=404)
         if target.get("author_id") != uid and not is_adm:
-            return web.json_response({"error": "Редактировать лекцию может автор или админ"}, status=403)
+            return web.json_response({"error": "Редактировать материал может автор или админ"}, status=403)
 
         subject = str(body.get("subject", "")).strip()[:120]
         title = str(body.get("title", "")).strip()[:150]
         lec_date = str(body.get("date", "")).strip()[:20] or target.get("date", "")
         note = str(body.get("note", "")).strip()[:500]
         if not subject or not title:
-            return web.json_response({"error": "Укажи предмет и подпись лекции"}, status=400)
+            return web.json_response({"error": "Укажи предмет и название материала"}, status=400)
 
-        old_stored = [p.get("stored", "") for p in target.get("photos", [])]
-        new_photos = _sanitize_photos(body.get("photos")) if "photos" in body else target.get("photos", [])
-        if not new_photos:
-            return web.json_response({"error": "В лекции должно остаться хотя бы одно фото"}, status=400)
+        current_files = list(_item_files(target))
+        old_stored = [f.get("stored", "") for f in current_files]
+        if "files" in body:
+            new_files = _sanitize_files(body.get("files"))
+        elif "photos" in body:
+            new_files = _sanitize_files(body.get("photos"))
+        else:
+            new_files = current_files
+        if not new_files:
+            return web.json_response({"error": "В материале должен остаться хотя бы один файл"}, status=400)
 
         target["subject"] = subject
         target["title"] = title
         target["date"] = lec_date
         target["note"] = note
-        target["photos"] = new_photos
+        target["files"] = new_files
+        target.pop("photos", None)
         save_lectures()
 
-        new_stored = {p.get("stored", "") for p in new_photos}
+        new_stored = {f.get("stored", "") for f in new_files}
         removed = [s for s in old_stored if s and s not in new_stored]
         _cleanup_unused_files(removed)
 
-    elif action == "add_photos":
+    elif action in ("add_files", "add_photos"):
         item_id = str(body.get("id", ""))
         target = next((x for x in LECTURES["items"] if x.get("id") == item_id), None)
         if not target:
-            return web.json_response({"error": "Лекция не найдена"}, status=404)
-        new_photos = _sanitize_photos(body.get("photos", []))
-        if not new_photos:
-            return web.json_response({"error": "Фото не переданы"}, status=400)
-        existing = target.setdefault("photos", [])
-        if len(existing) + len(new_photos) > 50:
-            return web.json_response({"error": "Максимум 50 фото в одной лекции"}, status=400)
-        existing.extend(new_photos)
+            return web.json_response({"error": "Материал не найден"}, status=404)
+        new_files = _sanitize_files(body.get("files") if "files" in body else body.get("photos", []))
+        if not new_files:
+            return web.json_response({"error": "Файлы не переданы"}, status=400)
+        existing = list(_item_files(target))
+        if len(existing) + len(new_files) > 50:
+            return web.json_response({"error": "Максимум 50 файлов в одном материале"}, status=400)
+        existing.extend(new_files)
+        target["files"] = existing
+        target.pop("photos", None)
         save_lectures()
 
-    elif action == "delete_photo":
+    elif action in ("delete_file", "delete_photo"):
         item_id = str(body.get("id", ""))
         stored = os.path.basename(str(body.get("stored", "")))
         target = next((x for x in LECTURES["items"] if x.get("id") == item_id), None)
         if not target:
-            return web.json_response({"error": "Лекция не найдена"}, status=404)
+            return web.json_response({"error": "Материал не найден"}, status=404)
         if target.get("author_id") != uid and not is_adm:
-            return web.json_response({"error": "Удалять фото может автор лекции или админ"}, status=403)
-        target["photos"] = [p for p in target.get("photos", []) if p.get("stored") != stored]
+            return web.json_response({"error": "Удалять файлы может автор материала или админ"}, status=403)
+        target["files"] = [f for f in _item_files(target) if f.get("stored") != stored]
+        target.pop("photos", None)
         save_lectures()
         _cleanup_unused_files([stored])
 
@@ -942,10 +952,10 @@ async def api_post_lectures(request: web.Request):
         item_id = str(body.get("id", ""))
         target = next((x for x in LECTURES["items"] if x.get("id") == item_id), None)
         if not target:
-            return web.json_response({"error": "Лекция не найдена"}, status=404)
+            return web.json_response({"error": "Материал не найден"}, status=404)
         if target.get("author_id") != uid and not is_adm:
-            return web.json_response({"error": "Удалить лекцию может автор или админ"}, status=403)
-        removed_files = [p.get("stored", "") for p in target.get("photos", [])]
+            return web.json_response({"error": "Удалить материал может автор или админ"}, status=403)
+        removed_files = [f.get("stored", "") for f in _item_files(target)]
         LECTURES["items"] = [x for x in LECTURES["items"] if x.get("id") != item_id]
         save_lectures()
         _cleanup_unused_files(removed_files)
@@ -2183,6 +2193,7 @@ async def main():
     app.router.add_post("/api/cancel", api_post_cancel)
     app.router.add_post("/api/lesson_notes", api_post_lesson_notes)
     app.router.add_post("/api/lectures", api_post_lectures)
+    app.router.add_post("/api/materials", api_post_lectures)
     app.router.add_post("/api/teachers", api_post_teachers)
     app.router.add_post("/api/topics", api_post_topics)
     app.router.add_post("/api/teams", api_post_teams)
