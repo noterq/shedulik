@@ -44,6 +44,7 @@ APP_URL = os.getenv("APP_URL", "https://t.me/pipiskiiiq_bot/shedilk")
 API_PORT = int(os.getenv("PORT", "8080"))
 BACKUP_CHAT_ENV = os.getenv("BACKUP_CHAT_ID", "").strip()
 MOODLE_ICS_ENV = os.getenv("MOODLE_ICS_URL", "").strip()
+MOODLE_PROXY_ENV = os.getenv("MOODLE_PROXY_URL", "").strip()
 MOODLE_SYNC_INTERVAL = 1800  # проверять Moodle каждые 30 минут
 
 OWNER_IDS_RAW = os.getenv("ADMIN_IDS", "829970441, 469525066, 5469525066")
@@ -652,6 +653,23 @@ async def api_post_moodle(request: web.Request):
             "added": added,
             "updated": updated,
             "moodle_connected": True,
+            "moodle_last_sync": int(MOODLE_STATE.get("last_sync", 0)),
+            "homework": HOMEWORK["items"],
+            "hw_logs": HW_LOGS.get("items", [])[:100],
+        })
+
+    elif action == "import_ics":
+        ics_text = str(body.get("ics_text", ""))
+        if not ics_text or len(ics_text) > 2_000_000:
+            return web.json_response({"error": "Файл .ics пустой или слишком большой"}, status=400)
+        added, updated, err = await import_moodle_ics_text(ics_text, notify_chat=bool(body.get("notify", False)))
+        if err:
+            return web.json_response({"error": err}, status=400)
+        return web.json_response({
+            "ok": True,
+            "added": added,
+            "updated": updated,
+            "moodle_connected": bool(CONFIG.get("moodle_url") or MOODLE_ICS_ENV),
             "moodle_last_sync": int(MOODLE_STATE.get("last_sync", 0)),
             "homework": HOMEWORK["items"],
             "hw_logs": HW_LOGS.get("items", [])[:100],
@@ -2965,25 +2983,10 @@ def _clean_moodle_summary(summary: str) -> str:
     return s.strip()
 
 
-async def sync_moodle_ics(notify_chat: bool = True) -> tuple[int, int, str]:
-    """Скачивает .ics из Moodle и добавляет/обновляет ДЗ. Возвращает (added, updated, error_msg)."""
-    url = (CONFIG.get("moodle_url") or MOODLE_ICS_ENV or "").strip()
-    if not url:
-        return 0, 0, ""
-
-    try:
-        timeout = aiohttp.ClientTimeout(total=25)
-        async with aiohttp.ClientSession(timeout=timeout) as sess:
-            async with sess.get(url) as resp:
-                if resp.status != 200:
-                    return 0, 0, f"HTTP {resp.status}"
-                raw_ics = await resp.text(encoding="utf-8", errors="replace")
-    except Exception as e:
-        logging.warning("Moodle sync fetch error: %s", e)
-        return 0, 0, str(e)
-
+async def import_moodle_ics_text(raw_ics: str, notify_chat: bool = True) -> tuple[int, int, str]:
+    """Парсит текст .ics из Moodle и добавляет/обновляет ДЗ."""
     if "BEGIN:VCALENDAR" not in raw_ics:
-        return 0, 0, "Ответ сервера не похож на календарь .ics (проверь ссылку)"
+        return 0, 0, "Файл не похож на календарь .ics из Moodle"
 
     events = parse_moodle_ics_events(raw_ics)
     today = datetime.now(TZ).date()
@@ -3031,7 +3034,6 @@ async def sync_moodle_ics(notify_chat: bool = True) -> tuple[int, int, str]:
             seen_uids[uid] = deadline_iso
             continue
 
-        # Уже импортировалось ранее и было удалено вручную — не воскрешаем
         if uid in seen_uids:
             continue
 
@@ -3073,6 +3075,76 @@ async def sync_moodle_ics(notify_chat: bool = True) -> tuple[int, int, str]:
         await post(BOT_INSTANCE, b["chat"], b["thread"], "\n".join(lines))
 
     return len(added_items), updated_count, ""
+
+
+async def sync_moodle_ics(notify_chat: bool = True) -> tuple[int, int, str]:
+    """Скачивает .ics из Moodle по ссылке (поддерживает HTTP и SOCKS5 через MOODLE_PROXY_URL)."""
+    url = (CONFIG.get("moodle_url") or MOODLE_ICS_ENV or "").strip()
+    if not url:
+        return 0, 0, ""
+
+    proxy = MOODLE_PROXY_ENV or None
+    try:
+        timeout = aiohttp.ClientTimeout(total=20)
+        if proxy and proxy.lower().startswith(("socks4://", "socks5://", "socks5h://")):
+            try:
+                from aiohttp_socks import ProxyConnector
+            except ImportError:
+                return 0, 0, "Для SOCKS5-прокси добавь aiohttp-socks в requirements.txt (или укажи http:// вместо socks5://)"
+            connector = ProxyConnector.from_url(proxy, ssl=False)
+            async with aiohttp.ClientSession(connector=connector, timeout=timeout) as sess:
+                async with sess.get(url) as resp:
+                    if resp.status != 200:
+                        return 0, 0, f"HTTP {resp.status}"
+                    raw_ics = await resp.text(encoding="utf-8", errors="replace")
+        else:
+            async with aiohttp.ClientSession(timeout=timeout) as sess:
+                async with sess.get(url, proxy=proxy, ssl=False) as resp:
+                    if resp.status != 200:
+                        return 0, 0, f"HTTP {resp.status}"
+                    raw_ics = await resp.text(encoding="utf-8", errors="replace")
+    except Exception as e:
+        logging.warning("Moodle sync fetch error: %s", e)
+        msg = str(e)
+        if "Connect call failed" in msg or "Cannot connect to host" in msg:
+            return 0, 0, "Сайт вуза блокирует IP сервера Bothost. Используй кнопку «Загрузить .ics файл» (или укажи РФ-прокси MOODLE_PROXY_URL)."
+        return 0, 0, msg
+
+    return await import_moodle_ics_text(raw_ics, notify_chat=notify_chat)
+
+
+@dp.message(F.document)
+async def on_moodle_ics_document(message: Message):
+    """Если админ присылает боту .ics файл из Moodle — автоматически импортируем ДЗ."""
+    doc = message.document
+    if not doc or not (doc.file_name or "").lower().endswith(".ics"):
+        return
+    if not await is_admin(message.bot, message.chat, message.from_user.id):
+        return
+    if doc.file_size and doc.file_size > 2_000_000:
+        await retry(lambda: message.answer("❌ Файл .ics слишком большой (макс. 2 МБ)."))
+        return
+
+    tmp_path = os.path.join(UPLOADS_DIR, f"moodle_tmp_{uuid.uuid4().hex[:8]}.ics")
+    try:
+        await message.bot.download(doc, destination=tmp_path)
+        with open(tmp_path, "r", encoding="utf-8", errors="replace") as f:
+            raw_ics = f.read()
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+    added, updated, err = await import_moodle_ics_text(raw_ics, notify_chat=False)
+    if err:
+        await retry(lambda: message.answer(f"❌ {html.escape(err)}", parse_mode=ParseMode.HTML))
+    else:
+        await retry(lambda: message.answer(
+            f"✅ Импорт из Moodle (.ics) готов!\nНовых ДЗ: <b>{added}</b>, обновлено: <b>{updated}</b>.",
+            parse_mode=ParseMode.HTML,
+        ))
 
 
 async def moodle_tick():
