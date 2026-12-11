@@ -43,6 +43,8 @@ GH_REPO = os.getenv("GH_REPO", "")  # например: noterq/shedulik-app
 APP_URL = os.getenv("APP_URL", "https://t.me/pipiskiiiq_bot/shedilk")
 API_PORT = int(os.getenv("PORT", "8080"))
 BACKUP_CHAT_ENV = os.getenv("BACKUP_CHAT_ID", "").strip()
+MOODLE_ICS_ENV = os.getenv("MOODLE_ICS_URL", "").strip()
+MOODLE_SYNC_INTERVAL = 1800  # проверять Moodle каждые 30 минут
 
 OWNER_IDS_RAW = os.getenv("ADMIN_IDS", "829970441, 469525066, 5469525066")
 OWNER_IDS = {int(x) for x in OWNER_IDS_RAW.replace(" ", "").split(",") if x.isdigit()}
@@ -101,11 +103,13 @@ TEAMS: dict = jload("teams.json", {"next_id": 1, "items": []})
 LECTURES: dict = jload("lectures.json", {"next_id": 1, "items": []})
 LESSON_NOTES: dict = jload("lesson_notes.json", {"next_id": 1, "by_key": {}})
 FILES_INDEX: dict = jload("files_index.json", {})
+MOODLE_STATE: dict = jload("moodle_state.json", {"seen_uids": {}, "last_sync": 0})
 
 CONFIG: dict = {
     "admins": [],
     "bound": None,
     "backup_chat": int(BACKUP_CHAT_ENV) if BACKUP_CHAT_ENV.lstrip("-").isdigit() else None,
+    "moodle_url": MOODLE_ICS_ENV,
     "morning": {"enabled": True, "time": "08:00", "last": ""},
     "reminders": {"enabled": True, "time": "20:00", "last": ""},
     "anchor": {"monday": "2026-11-16", "even": True},
@@ -118,6 +122,8 @@ for _k, _v in _loaded.items():
         CONFIG[_k] = _v
 if CONFIG.get("backup_chat") is None and BACKUP_CHAT_ENV.lstrip("-").isdigit():
     CONFIG["backup_chat"] = int(BACKUP_CHAT_ENV)
+if not CONFIG.get("moodle_url") and MOODLE_ICS_ENV:
+    CONFIG["moodle_url"] = MOODLE_ICS_ENV
 
 
 def all_admin_ids() -> set[int]:
@@ -600,8 +606,67 @@ async def api_get_data(request: web.Request):
     payload["is_member"] = is_mem
     payload["user_id"] = uid
     payload["has_backup_chat"] = bool(CONFIG.get("backup_chat"))
+    payload["moodle_connected"] = bool(CONFIG.get("moodle_url") or MOODLE_ICS_ENV) if is_adm else False
+    payload["moodle_last_sync"] = int(MOODLE_STATE.get("last_sync", 0)) if is_adm else 0
     payload["hw_logs"] = HW_LOGS.get("items", [])[:100] if is_adm else []
     return web.json_response(payload)
+
+
+async def api_post_moodle(request: web.Request):
+    """Управление и ручная синхронизация ДЗ из Moodle прямо из Mini App (только админы)."""
+    user = verify_telegram_init_data(request.headers.get("X-Telegram-Init-Data", ""))
+    uid = int(user["id"]) if user and "id" in user else None
+    if not uid or uid not in all_admin_ids():
+        return web.json_response({"error": "Синхронизация с Moodle доступна только админам"}, status=403)
+
+    body = await request.json()
+    action = body.get("action")
+
+    if action == "set_url":
+        url = str(body.get("url", "")).strip()
+        if not (url.startswith("http://") or url.startswith("https://")):
+            return web.json_response({"error": "Вставь полную ссылку из Moodle (https://...)"}, status=400)
+        CONFIG["moodle_url"] = url
+        save_config()
+        added, updated, err = await sync_moodle_ics(notify_chat=False)
+        if err:
+            return web.json_response({"error": f"Ссылка сохранена, но ошибка загрузки: {err}"}, status=502)
+        return web.json_response({
+            "ok": True,
+            "added": added,
+            "updated": updated,
+            "moodle_connected": True,
+            "moodle_last_sync": int(MOODLE_STATE.get("last_sync", 0)),
+            "homework": HOMEWORK["items"],
+            "hw_logs": HW_LOGS.get("items", [])[:100],
+        })
+
+    elif action == "sync":
+        if not (CONFIG.get("moodle_url") or MOODLE_ICS_ENV):
+            return web.json_response({"error": "Сначала укажи ссылку календаря Moodle в Настройках"}, status=400)
+        added, updated, err = await sync_moodle_ics(notify_chat=bool(body.get("notify", False)))
+        if err:
+            return web.json_response({"error": f"Ошибка Moodle: {err}"}, status=502)
+        return web.json_response({
+            "ok": True,
+            "added": added,
+            "updated": updated,
+            "moodle_connected": True,
+            "moodle_last_sync": int(MOODLE_STATE.get("last_sync", 0)),
+            "homework": HOMEWORK["items"],
+            "hw_logs": HW_LOGS.get("items", [])[:100],
+        })
+
+    elif action == "disable":
+        CONFIG["moodle_url"] = ""
+        save_config()
+        return web.json_response({
+            "ok": True,
+            "moodle_connected": bool(MOODLE_ICS_ENV),
+            "moodle_last_sync": int(MOODLE_STATE.get("last_sync", 0)),
+        })
+
+    return web.json_response({"error": "Неизвестное действие"}, status=400)
 
 
 async def api_post_hw(request: web.Request):
@@ -2151,6 +2216,8 @@ HELP_TEXT = (
     "/bind — привязать группу/топик (доступ + уведомления)\n"
     "/unbind — отключить привязку\n"
     "/setbackup <code>chat_id</code> — канал для бэкапа файлов\n"
+    "/setmoodle <code>URL</code> | <code>off</code> — автосинхронизация ДЗ из Moodle\n"
+    "/syncmoodle — проверить новые ДЗ в Moodle прямо сейчас\n"
     "/morning <code>ЧЧ:ММ</code> | <code>off</code> | <code>on</code> — утренняя сводка\n"
     "/reminders <code>ЧЧ:ММ</code> | <code>off</code> | <code>on</code> — вечерние напоминания\n"
     "/reload — перечитать schedule.json\n"
@@ -2462,6 +2529,69 @@ async def cmd_setbackup(message: Message, command: CommandObject):
     ))
 
 
+@dp.message(Command("setmoodle"))
+async def cmd_setmoodle(message: Message, command: CommandObject):
+    """Привязывает динамический URL календаря Moodle (.ics) для автовыгрузки ДЗ."""
+    if not await require_admin(message):
+        return
+    arg = (command.args or "").strip()
+    # Удаляем сообщение с личным authtoken в ссылке ради безопасности
+    try:
+        await message.delete()
+    except TelegramBadRequest:
+        pass
+
+    if not arg:
+        state = "привязан ✅" if CONFIG.get("moodle_url") else "не настроен"
+        await retry(lambda: message.answer(
+            f"🎓 Moodle-календарь: {state}.\n"
+            "Чтобы привязать: /setmoodle <code>ссылка_из_Moodle</code>\n"
+            "Отключить: /setmoodle off",
+            parse_mode=ParseMode.HTML,
+        ))
+        return
+
+    if arg.lower() in ("off", "none", "clear", "выкл"):
+        CONFIG["moodle_url"] = ""
+        save_config()
+        await retry(lambda: message.answer("🎓 Автосинхронизация с Moodle отключена."))
+        return
+
+    if not (arg.startswith("http://") or arg.startswith("https://")):
+        await retry(lambda: message.answer("❌ Передай полную ссылку (начинается с https://)."))
+        return
+
+    CONFIG["moodle_url"] = arg
+    save_config()
+    await retry(lambda: message.answer("⏳ Ссылка Moodle сохранена, делаю первую загрузку ДЗ..."))
+    added, updated, err = await sync_moodle_ics(notify_chat=False)
+    if err:
+        await retry(lambda: message.answer(f"⚠️ Не удалось загрузить календарь Moodle: {html.escape(err)}", parse_mode=ParseMode.HTML))
+    else:
+        await retry(lambda: message.answer(
+            f"✅ Moodle подключён! Добавлено новых ДЗ: <b>{added}</b>, обновлено: <b>{updated}</b>.\n"
+            "Дальше бот сам будет проверять новые задания каждые 30 минут.",
+            parse_mode=ParseMode.HTML,
+        ))
+
+
+@dp.message(Command("syncmoodle"))
+async def cmd_syncmoodle(message: Message):
+    if not await require_admin(message):
+        return
+    if not CONFIG.get("moodle_url"):
+        await retry(lambda: message.answer("Moodle не привязан. Используй /setmoodle <ссылка>."))
+        return
+    added, updated, err = await sync_moodle_ics(notify_chat=False)
+    if err:
+        await retry(lambda: message.answer(f"❌ Ошибка Moodle: {html.escape(err)}", parse_mode=ParseMode.HTML))
+    else:
+        await retry(lambda: message.answer(
+            f"🔄 Проверка Moodle завершена: новых ДЗ — <b>{added}</b>, обновлено — <b>{updated}</b>.",
+            parse_mode=ParseMode.HTML,
+        ))
+
+
 @dp.message(Command("morning"))
 async def cmd_morning(message: Message, command: CommandObject):
     m = CONFIG["morning"]
@@ -2718,6 +2848,242 @@ async def receive_reason(message: Message):
     await post(message.bot, tchat, tthread, note)
 
 
+# ───────────────────────── автосинхронизация ДЗ из Moodle (.ics) ─────────────────────────
+
+def _save_moodle_state() -> None:
+    jsave("moodle_state.json", MOODLE_STATE)
+
+
+def _ics_unescape(val: str) -> str:
+    val = val.replace("\\n", "\n").replace("\\N", "\n")
+    val = val.replace("\\,", ",").replace("\\;", ";").replace("\\\\", "\\")
+    val = re.sub(r"<br\s*/?>", "\n", val, flags=re.IGNORECASE)
+    val = re.sub(r"<[^>]+>", "", val)
+    val = html.unescape(val)
+    return re.sub(r"\n{3,}", "\n\n", val).strip()
+
+
+def _parse_ics_dt(raw: str) -> date | None:
+    s = raw.strip()
+    m_dt = re.match(r"^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)$", s)
+    if m_dt:
+        y, mo, da, hh, mi, se = map(int, m_dt.groups()[:6])
+        if m_dt.group(7) == "Z":
+            dt = datetime(y, mo, da, hh, mi, se, tzinfo=timezone.utc).astimezone(TZ)
+        else:
+            dt = datetime(y, mo, da, hh, mi, se, tzinfo=TZ)
+        return dt.date()
+    m_d = re.match(r"^(\d{4})(\d{2})(\d{2})$", s)
+    if m_d:
+        y, mo, da = map(int, m_d.groups())
+        try:
+            return date(y, mo, da)
+        except ValueError:
+            return None
+    return None
+
+
+def parse_moodle_ics_events(ics_text: str) -> list[dict]:
+    """Парсит VEVENT из iCal-ленты Moodle без сторонних библиотек."""
+    unfolded = re.sub(r"\r?\n[ \t]", "", ics_text)
+    events: list[dict] = []
+    cur: dict | None = None
+
+    for raw_line in unfolded.splitlines():
+        line_s = raw_line.strip()
+        if line_s == "BEGIN:VEVENT":
+            cur = {}
+            continue
+        if line_s == "END:VEVENT":
+            if cur is not None:
+                events.append(cur)
+                cur = None
+            continue
+        if cur is None or ":" not in raw_line:
+            continue
+        key_part, val_part = raw_line.split(":", 1)
+        prop_name = key_part.split(";", 1)[0].strip().upper()
+        if prop_name in ("UID", "SUMMARY", "DESCRIPTION", "CATEGORIES", "DTSTART", "DTEND"):
+            cur[prop_name] = val_part.strip()
+
+    return events
+
+
+def _all_schedule_subjects() -> list[str]:
+    seen = []
+    for week in SCHEDULE.values():
+        for lessons in week.values():
+            for _, name, _ in lessons:
+                if name and name not in seen:
+                    seen.append(name)
+    return seen
+
+
+def _match_moodle_subject(categories: str, summary: str) -> str:
+    cat = _ics_unescape(categories).strip()
+    hay = f"{cat} {summary}".lower()
+    subjects = _all_schedule_subjects()
+
+    # 1. Прямое совпадение с предметом из расписания
+    for subj in subjects:
+        if subj.lower() in hay:
+            return subj
+
+    # 2. Совпадение по ключевым корням
+    hints = [
+        ("математический анализ", ("матан", "мат. анализ", "математич")),
+        ("алгебра и геометрия", ("алгебр", "геометр", "лин. алг", "линал")),
+        ("физические основы информационной безопасности", ("фоиб", "физическ", "информационной безопасн")),
+        ("безопасность жизнедеятельности", ("бжд", "жизнедеятельн")),
+        ("история россии", ("истор",)),
+        ("основы российской государственности", ("орг", "государственност")),
+        ("введение в специальность", ("ввс", "введение в спец")),
+        ("информационные технологии", ("информационн", "информатик")),
+        ("иностранный язык", ("иностран", "англ", "english", "немец")),
+        ("физкультура", ("физкульт", "физическая культ")),
+    ]
+    for canon_low, roots in hints:
+        if any(r in hay for r in roots):
+            matched = next((s for s in subjects if s.lower() == canon_low), None)
+            if matched:
+                return matched
+
+    if cat:
+        return cat[:120]
+    return "Moodle"
+
+
+def _clean_moodle_summary(summary: str) -> str:
+    s = _ics_unescape(summary)
+    s = re.sub(
+        r"\s*[-—–]\s*(крайний срок сдачи|срок сдачи|окончание|завершение|is due|closes|due)\s*$",
+        "",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(r"\s*\((закрывается|завершается|сдача|окончание)\)\s*$", "", s, flags=re.IGNORECASE)
+    return s.strip()
+
+
+async def sync_moodle_ics(notify_chat: bool = True) -> tuple[int, int, str]:
+    """Скачивает .ics из Moodle и добавляет/обновляет ДЗ. Возвращает (added, updated, error_msg)."""
+    url = (CONFIG.get("moodle_url") or MOODLE_ICS_ENV or "").strip()
+    if not url:
+        return 0, 0, ""
+
+    try:
+        timeout = aiohttp.ClientTimeout(total=25)
+        async with aiohttp.ClientSession(timeout=timeout) as sess:
+            async with sess.get(url) as resp:
+                if resp.status != 200:
+                    return 0, 0, f"HTTP {resp.status}"
+                raw_ics = await resp.text(encoding="utf-8", errors="replace")
+    except Exception as e:
+        logging.warning("Moodle sync fetch error: %s", e)
+        return 0, 0, str(e)
+
+    if "BEGIN:VCALENDAR" not in raw_ics:
+        return 0, 0, "Ответ сервера не похож на календарь .ics (проверь ссылку)"
+
+    events = parse_moodle_ics_events(raw_ics)
+    today = datetime.now(TZ).date()
+    min_date = today - timedelta(days=7)
+
+    seen_uids: dict = MOODLE_STATE.setdefault("seen_uids", {})
+    by_uid = {h.get("moodle_uid"): h for h in HOMEWORK["items"] if h.get("moodle_uid")}
+
+    added_items: list[dict] = []
+    updated_count = 0
+    changed_hw = False
+
+    for ev in events:
+        uid = ev.get("UID", "").strip()
+        summary_raw = ev.get("SUMMARY", "").strip()
+        if not uid or not summary_raw:
+            continue
+
+        due_date = _parse_ics_dt(ev.get("DTEND", "")) or _parse_ics_dt(ev.get("DTSTART", ""))
+        if not due_date or due_date < min_date:
+            continue
+
+        subject = _match_moodle_subject(ev.get("CATEGORIES", ""), summary_raw)
+        clean_title = _clean_moodle_summary(summary_raw)
+        desc = _ics_unescape(ev.get("DESCRIPTION", ""))
+        if desc and desc.lower() != clean_title.lower():
+            text = f"{clean_title}\n{desc}"[:950]
+        else:
+            text = clean_title[:950]
+        if not text:
+            continue
+
+        deadline_disp = due_date.strftime("%d.%m")
+        deadline_iso = due_date.isoformat()
+
+        if uid in by_uid:
+            existing = by_uid[uid]
+            if existing.get("deadline_iso") != deadline_iso or existing.get("text") != text:
+                existing["deadline"] = deadline_disp
+                existing["deadline_iso"] = deadline_iso
+                existing["text"] = text
+                existing["subject"] = subject
+                updated_count += 1
+                changed_hw = True
+            seen_uids[uid] = deadline_iso
+            continue
+
+        # Уже импортировалось ранее и было удалено вручную — не воскрешаем
+        if uid in seen_uids:
+            continue
+
+        hid = HOMEWORK["next_id"]
+        HOMEWORK["next_id"] += 1
+        new_item = {
+            "id": f"hw_{hid}",
+            "num": hid,
+            "deadline": deadline_disp,
+            "deadline_iso": deadline_iso,
+            "subject": subject,
+            "text": text,
+            "moodle_uid": uid,
+            "source": "moodle",
+        }
+        HOMEWORK["items"].append(new_item)
+        by_uid[uid] = new_item
+        seen_uids[uid] = deadline_iso
+        added_items.append(new_item)
+        changed_hw = True
+        record_hw_log("add", None, "Moodle (авто)", subject, deadline_disp, text)
+
+    MOODLE_STATE["last_sync"] = int(time.time())
+    _save_moodle_state()
+    if changed_hw:
+        save_hw()
+
+    if notify_chat and added_items and BOT_INSTANCE and CONFIG.get("bound"):
+        b = CONFIG["bound"]
+        lines = ["🆕 <b>Новые задания с Moodle:</b>", ""]
+        for it in added_items[:10]:
+            first_line = it["text"].splitlines()[0][:140]
+            lines.append(
+                f"• <b>{html.escape(it['subject'])}</b> (до {html.escape(it['deadline'])}): "
+                f"{html.escape(first_line)}"
+            )
+        if len(added_items) > 10:
+            lines.append(f"<i>…и ещё {len(added_items) - 10}</i>")
+        await post(BOT_INSTANCE, b["chat"], b["thread"], "\n".join(lines))
+
+    return len(added_items), updated_count, ""
+
+
+async def moodle_tick():
+    if not (CONFIG.get("moodle_url") or MOODLE_ICS_ENV):
+        return
+    last = int(MOODLE_STATE.get("last_sync", 0))
+    if time.time() - last < MOODLE_SYNC_INTERVAL:
+        return
+    await sync_moodle_ics(notify_chat=True)
+
+
 # ───────────────────────── утренняя сводка и вечерние напоминания ─────────────────────────
 
 async def morning_tick(bot: Bot):
@@ -2765,6 +3131,7 @@ async def scheduler_loop(bot: Bot):
         try:
             await morning_tick(bot)
             await evening_tick(bot)
+            await moodle_tick()
         except Exception:
             logging.exception("Ошибка планировщика")
         await asyncio.sleep(30)
@@ -2782,6 +3149,7 @@ async def main():
     app.router.add_get("/api/data", api_get_data)
     app.router.add_get("/api/schedule.ics", api_schedule_ics)
     app.router.add_post("/api/hw", api_post_hw)
+    app.router.add_post("/api/moodle", api_post_moodle)
     app.router.add_post("/api/exams", api_post_exams)
     app.router.add_post("/api/schedule", api_post_schedule)
     app.router.add_post("/api/cancel", api_post_cancel)
