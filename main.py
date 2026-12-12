@@ -272,6 +272,13 @@ def _sanitize_payload_for_github(payload: dict) -> dict:
             it.pop("user_id", None)
             it.pop("user_name", None)
 
+    for ex in safe.get("exams", []):
+        for f in ex.get("files", []):
+            f.pop("tg_file_id", None)
+        for n in ex.get("notes", []):
+            n.pop("author_id", None)
+            n.pop("author_name", None)
+
     for tm in safe.get("teams", []):
         tm.pop("author_id", None)
         members = tm.get("members", [])
@@ -405,22 +412,33 @@ MAT = "Математический анализ"
 ALG = "Алгебра и геометрия"
 LISTS = "Смотрим по спискам"
 
+BELL_SLOTS = [
+    (1, "09:00", "10:30"),
+    (2, "10:40", "12:10"),
+    (3, "12:20", "13:50"),
+    (4, "14:00", "15:30"),
+    (5, "15:40", "17:10"),
+    (6, "17:20", "18:50"),
+]
+BELL_END_BY_START = {s: e for _, s, e in BELL_SLOTS}
+BELL_TIME_FIXES = {"10:30": "10:40", "12:10": "12:20"}
+
 DEFAULT_SCHEDULE = {
     "even": {
         0: [("10:40", BZD, "208"), ("12:20", HIST, "0214"), ("14:00", HIST, "0436")],
         1: [("10:40", L, LISTS), ("14:00", ORG, "0436"), ("15:40", FIZ, "")],
         2: [("10:40", VVS, "0410"), ("12:20", OFIB, "0406"), ("14:00", ORG, "407")],
-        3: [("09:00", IT, "0406"), ("10:30", L, LISTS), ("14:00", MAT, "418"), ("15:40", FIZ, "")],
+        3: [("09:00", IT, "0406"), ("10:40", L, LISTS), ("14:00", MAT, "418"), ("15:40", FIZ, "")],
         4: [("09:00", MAT, "0317"), ("10:40", IT, "403/8")],
-        5: [("09:00", OFIB, "0406"), ("10:30", ALG, "0414"), ("12:20", ALG, "0302")],
+        5: [("09:00", OFIB, "0406"), ("10:40", ALG, "0414"), ("12:20", ALG, "0302")],
     },
     "odd": {
         0: [("09:00", OFIB, "0312"), ("10:40", BZD, "208"), ("12:20", HIST, "0214"), ("14:00", HIST, "0436")],
         1: [("10:40", L, LISTS), ("14:00", VVS, "0406"), ("15:40", FIZ, "")],
         2: [("10:40", VVS, "0410"), ("12:20", OFIB, "0406"), ("14:00", ORG, "407")],
-        3: [("10:30", L, LISTS), ("14:00", MAT, "418"), ("15:40", FIZ, "")],
-        4: [("09:00", MAT, "0317"), ("10:40", IT, "403/8"), ("12:10", BZD, "418")],
-        5: [("09:00", OFIB, "0406"), ("10:30", ALG, "0414"), ("12:20", ALG, "0302")],
+        3: [("10:40", L, LISTS), ("14:00", MAT, "418"), ("15:40", FIZ, "")],
+        4: [("09:00", MAT, "0317"), ("10:40", IT, "403/8"), ("12:20", BZD, "418")],
+        5: [("09:00", OFIB, "0406"), ("10:40", ALG, "0414"), ("12:20", ALG, "0302")],
     },
 }
 
@@ -458,6 +476,7 @@ def read_schedule_file() -> dict:
             items = []
             for entry in lessons:
                 t, name, *rest = entry
+                t = BELL_TIME_FIXES.get(t, t)
                 datetime.strptime(t, "%H:%M")
                 items.append((t, name, rest[0] if rest else ""))
             result[key][day] = sorted(items, key=lambda x: x[0])
@@ -699,6 +718,11 @@ async def api_post_hw(request: web.Request):
     if action == "add":
         subject = str(body.get("subject", "")).strip()[:120]
         deadline_disp, deadline_iso = normalize_hw_deadline(body.get("deadline", ""))
+        deadline_time = str(body.get("deadline_time", "")).strip()[:5]
+        if deadline_time and not TIME_RE.match(deadline_time):
+            deadline_time = ""
+        if deadline_time and deadline_iso and deadline_time not in deadline_disp:
+            deadline_disp = f"{deadline_disp} {deadline_time}"
         text = str(body.get("text", "")).strip()[:1000]
         if not subject or not text:
             return web.json_response({"error": "Заполни предмет и текст"}, status=400)
@@ -709,6 +733,7 @@ async def api_post_hw(request: web.Request):
             "num": hid,
             "deadline": deadline_disp,
             "deadline_iso": deadline_iso,
+            "deadline_time": deadline_time,
             "subject": subject,
             "text": text,
         })
@@ -748,6 +773,9 @@ async def api_post_hw(request: web.Request):
         item_id = str(body.get("id", ""))
         subject = str(body.get("subject", "")).strip()[:120]
         deadline_raw = str(body.get("deadline", "")).strip()
+        deadline_time = str(body.get("deadline_time", "")).strip()[:5]
+        if deadline_time and not TIME_RE.match(deadline_time):
+            deadline_time = ""
         text = str(body.get("text", "")).strip()[:1000]
         if not subject or not text:
             return web.json_response({"error": "Заполни предмет и текст"}, status=400)
@@ -761,9 +789,12 @@ async def api_post_hw(request: web.Request):
                 else:
                     new_dead = old_dead or "скоро"
                     new_iso = item.get("deadline_iso", "")
+                if deadline_time and new_iso and deadline_time not in new_dead:
+                    new_dead = f"{new_dead} {deadline_time}"
                 item["subject"] = subject
                 item["deadline"] = new_dead
                 item["deadline_iso"] = new_iso
+                item["deadline_time"] = deadline_time
                 item["text"] = text
                 record_hw_log(
                     "edit", uid, uname, subject, new_dead, text,
@@ -915,20 +946,55 @@ async def api_serve_file(request: web.Request):
 
 
 async def api_post_exams(request: web.Request):
-    """Редактировать зачёты могут ТОЛЬКО админы."""
+    """Зачёты: создание/правка/удаление — только админы; заметки к зачёту — участники группы."""
+    body = await request.json()
+    action = body.get("action")
+
+    if action in ("add_note", "delete_note"):
+        _, uid, uname, is_adm, err = await auth_member(request)
+        if err:
+            return err
+        exam_id = str(body.get("exam_id", ""))
+        exam = next((x for x in EXAMS["items"] if x.get("id") == exam_id), None)
+        if not exam:
+            return web.json_response({"error": "Зачёт не найден"}, status=404)
+        notes = exam.setdefault("notes", [])
+
+        if action == "add_note":
+            text = str(body.get("text", "")).strip()[:400]
+            if not text:
+                return web.json_response({"error": "Напиши текст заметки"}, status=400)
+            notes.append({
+                "id": f"en_{int(time.time() * 1000)}_{uuid.uuid4().hex[:4]}",
+                "text": text,
+                "author_id": uid,
+                "author_name": uname,
+                "created_at": datetime.now(TZ).strftime("%d.%m %H:%M"),
+            })
+            save_exams()
+        else:
+            note_id = str(body.get("note_id", ""))
+            target = next((n for n in notes if n.get("id") == note_id), None)
+            if not target:
+                return web.json_response({"error": "Заметка не найдена"}, status=404)
+            if target.get("author_id") != uid and not is_adm:
+                return web.json_response({"error": "Удалить заметку может автор или админ"}, status=403)
+            exam["notes"] = [n for n in notes if n.get("id") != note_id]
+            save_exams()
+
+        return web.json_response({"ok": True, "exams": EXAMS["items"]})
+
     user = verify_telegram_init_data(request.headers.get("X-Telegram-Init-Data", ""))
     uid = int(user["id"]) if user and "id" in user else None
     if not uid or uid not in all_admin_ids():
         return web.json_response({"error": "Только админы могут менять зачёты"}, status=403)
-
-    body = await request.json()
-    action = body.get("action")
 
     if action in ("add", "edit"):
         subject = str(body.get("subject", "")).strip()[:120]
         ex_type = str(body.get("type", "Зачёт")).strip()[:50]
         ex_date = str(body.get("date", "")).strip()[:20]
         room = str(body.get("room", "")).strip()[:40]
+        note = str(body.get("note", "")).strip()[:1000]
         topics = [str(t).strip()[:300] for t in body.get("topics", []) if str(t).strip()]
         raw_files = body.get("files", [])
         files = []
@@ -956,6 +1022,8 @@ async def api_post_exams(request: web.Request):
                 "type": ex_type,
                 "date": ex_date,
                 "room": room,
+                "note": note,
+                "notes": [],
                 "topics": topics,
                 "files": files,
             })
@@ -968,9 +1036,11 @@ async def api_post_exams(request: web.Request):
                         "type": ex_type,
                         "date": ex_date,
                         "room": room,
+                        "note": note,
                         "topics": topics,
                         "files": files,
                     })
+                    item.setdefault("notes", [])
                     break
         save_exams()
 
@@ -1748,8 +1818,9 @@ def lesson_notes_for(start: datetime) -> list[dict]:
 
 
 def fmt(start, name, room) -> str:
+    end_str = BELL_END_BY_START.get(f"{start:%H:%M}") or f"{(start + timedelta(minutes=LESSON_MINUTES)):%H:%M}"
     room_part = f" · {room}" if room else ""
-    return f"{start:%H:%M} {name}{room_part}"
+    return f"{start:%H:%M}–{end_str} {name}{room_part}"
 
 
 def line(item, mark: str = "") -> str:
@@ -2881,7 +2952,8 @@ def _ics_unescape(val: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", val).strip()
 
 
-def _parse_ics_dt(raw: str) -> date | None:
+def _parse_ics_dt(raw: str) -> tuple[date | None, str]:
+    """Возвращает (date, 'HH:MM') с учётом локального часового пояса TZ."""
     s = raw.strip()
     m_dt = re.match(r"^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)$", s)
     if m_dt:
@@ -2890,15 +2962,15 @@ def _parse_ics_dt(raw: str) -> date | None:
             dt = datetime(y, mo, da, hh, mi, se, tzinfo=timezone.utc).astimezone(TZ)
         else:
             dt = datetime(y, mo, da, hh, mi, se, tzinfo=TZ)
-        return dt.date()
+        return dt.date(), dt.strftime("%H:%M")
     m_d = re.match(r"^(\d{4})(\d{2})(\d{2})$", s)
     if m_d:
         y, mo, da = map(int, m_d.groups())
         try:
-            return date(y, mo, da)
+            return date(y, mo, da), ""
         except ValueError:
-            return None
-    return None
+            return None, ""
+    return None, ""
 
 
 def parse_moodle_ics_events(ics_text: str) -> list[dict]:
@@ -3005,7 +3077,9 @@ async def import_moodle_ics_text(raw_ics: str, notify_chat: bool = True) -> tupl
         if not uid or not summary_raw:
             continue
 
-        due_date = _parse_ics_dt(ev.get("DTEND", "")) or _parse_ics_dt(ev.get("DTSTART", ""))
+        due_date, due_time = _parse_ics_dt(ev.get("DTEND", ""))
+        if not due_date:
+            due_date, due_time = _parse_ics_dt(ev.get("DTSTART", ""))
         if not due_date or due_date < min_date:
             continue
 
@@ -3019,14 +3093,20 @@ async def import_moodle_ics_text(raw_ics: str, notify_chat: bool = True) -> tupl
         if not text:
             continue
 
-        deadline_disp = due_date.strftime("%d.%m")
+        deadline_disp = f"{due_date:%d.%m} {due_time}".strip() if due_time else due_date.strftime("%d.%m")
         deadline_iso = due_date.isoformat()
 
         if uid in by_uid:
             existing = by_uid[uid]
-            if existing.get("deadline_iso") != deadline_iso or existing.get("text") != text:
+            if (
+                existing.get("deadline_iso") != deadline_iso
+                or existing.get("deadline_time", "") != due_time
+                or existing.get("deadline") != deadline_disp
+                or existing.get("text") != text
+            ):
                 existing["deadline"] = deadline_disp
                 existing["deadline_iso"] = deadline_iso
+                existing["deadline_time"] = due_time
                 existing["text"] = text
                 existing["subject"] = subject
                 updated_count += 1
@@ -3044,6 +3124,7 @@ async def import_moodle_ics_text(raw_ics: str, notify_chat: bool = True) -> tupl
             "num": hid,
             "deadline": deadline_disp,
             "deadline_iso": deadline_iso,
+            "deadline_time": due_time,
             "subject": subject,
             "text": text,
             "moodle_uid": uid,
