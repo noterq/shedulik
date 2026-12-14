@@ -104,13 +104,16 @@ TEAMS: dict = jload("teams.json", {"next_id": 1, "items": []})
 LECTURES: dict = jload("lectures.json", {"next_id": 1, "items": []})
 LESSON_NOTES: dict = jload("lesson_notes.json", {"next_id": 1, "by_key": {}})
 EXTRA_LESSONS: dict = jload("extra_lessons.json", {"next_id": 1, "items": []})
-ANNOUNCEMENTS: dict = jload("announcements.json", {"next_id": 1, "items": []})
+ANNOUNCEMENTS: dict = jload("announcements.json", {"next_id": 1, "items": [], "scheduled": []})
+ANNOUNCEMENTS.setdefault("scheduled", [])
 ACTIVITY: dict = jload("activity.json", {"visits": {}, "material_views": {}})
 FILES_INDEX: dict = jload("files_index.json", {})
 MOODLE_STATE: dict = jload("moodle_state.json", {"seen_uids": {}, "last_sync": 0})
 
 CONFIG: dict = {
     "admins": [],
+    "admin_names": {},
+    "protect_delete": False,
     "bound": None,
     "hw_topic": None,
     "backup_chat": int(BACKUP_CHAT_ENV) if BACKUP_CHAT_ENV.lstrip("-").isdigit() else None,
@@ -740,6 +743,26 @@ async def cors_middleware(request: web.Request, handler):
     return resp
 
 
+def build_admin_panel_state() -> dict:
+    names = CONFIG.get("admin_names", {})
+    return {
+        "morning": CONFIG.get("morning", {"enabled": True, "time": "08:00"}),
+        "reminders": CONFIG.get("reminders", {"enabled": True, "time": "20:00"}),
+        "weekly_digest": CONFIG.get("weekly_digest", {"enabled": True, "time": "19:00"}),
+        "protect_delete": bool(CONFIG.get("protect_delete", False)),
+        "has_bound": bool(CONFIG.get("bound")),
+        "owner_admins": [
+            {"id": int(oid), "name": names.get(str(oid), f"ID {oid}")}
+            for oid in sorted(OWNER_IDS)
+        ],
+        "extra_admins": [
+            {"id": int(aid), "name": names.get(str(aid), f"ID {aid}")}
+            for aid in CONFIG.get("admins", [])
+            if int(aid) not in OWNER_IDS
+        ],
+    }
+
+
 async def api_get_data(request: web.Request):
     init_data = request.headers.get("X-Telegram-Init-Data", "")
     user = verify_telegram_init_data(init_data)
@@ -748,7 +771,11 @@ async def api_get_data(request: web.Request):
     is_mem = bool(is_adm or (uid and await is_group_member(uid)))
 
     if uid and is_mem:
-        record_visit(uid, format_tg_user(user))
+        uname = format_tg_user(user)
+        record_visit(uid, uname)
+        if is_adm and CONFIG.setdefault("admin_names", {}).get(str(uid)) != uname:
+            CONFIG["admin_names"][str(uid)] = uname
+            jsave("config.json", CONFIG)
 
     # Посторонним отдаём обезличенную версию данных
     payload = build_public_payload(for_github=not is_mem)
@@ -756,10 +783,13 @@ async def api_get_data(request: web.Request):
     payload["is_member"] = is_mem
     payload["user_id"] = uid
     payload["has_backup_chat"] = bool(CONFIG.get("backup_chat"))
+    payload["protect_delete"] = bool(CONFIG.get("protect_delete", False))
     payload["moodle_connected"] = bool(CONFIG.get("moodle_url") or MOODLE_ICS_ENV) if is_adm else False
     payload["moodle_last_sync"] = int(MOODLE_STATE.get("last_sync", 0)) if is_adm else 0
     payload["hw_logs"] = HW_LOGS.get("items", [])[:100] if is_adm else []
     payload["activity_stats"] = build_activity_stats() if is_adm else None
+    payload["admin_panel"] = build_admin_panel_state() if is_adm else None
+    payload["scheduled_announcements"] = ANNOUNCEMENTS.get("scheduled", []) if is_adm else []
     return web.json_response(payload)
 
 
@@ -892,6 +922,7 @@ async def api_post_hw(request: web.Request):
             "subject": subject,
             "text": text,
             "files": files,
+            "author_id": uid,
         })
         save_hw()
         record_hw_log("add", uid, uname, subject, deadline_disp, text)
@@ -942,6 +973,8 @@ async def api_post_hw(request: web.Request):
         removed_files: list[str] = []
         for item in HOMEWORK["items"]:
             if item.get("id") == item_id:
+                if CONFIG.get("protect_delete") and not is_adm and item.get("author_id") != uid:
+                    return web.json_response({"error": "Включена защита: править чужие ДЗ могут только админы"}, status=403)
                 old_subj = item.get("subject", "")
                 old_dead = item.get("deadline", "")
                 old_txt = item.get("text", "")
@@ -975,6 +1008,8 @@ async def api_post_hw(request: web.Request):
         item_id = str(body.get("id", ""))
         target = next((x for x in HOMEWORK["items"] if x.get("id") == item_id), None)
         if target:
+            if CONFIG.get("protect_delete") and not is_adm and target.get("author_id") != uid:
+                return web.json_response({"error": "Включена защита: удалять чужие ДЗ могут только админы"}, status=403)
             removed_files = [f.get("stored", "") for f in target.get("files", [])]
             HOMEWORK["items"] = [x for x in HOMEWORK["items"] if x.get("id") != item_id]
             save_hw()
@@ -1388,8 +1423,47 @@ async def api_post_extra_lessons(request: web.Request):
     })
 
 
+async def _publish_announcement_item(
+    title: str, text: str, uid: int | None, uname: str, notify: bool = True
+) -> dict:
+    aid = ANNOUNCEMENTS.get("next_id", 1)
+    ANNOUNCEMENTS["next_id"] = aid + 1
+    now_str = datetime.now(TZ).strftime("%d.%m %H:%M")
+    readers = [{"id": uid, "name": uname, "at": now_str}] if uid else []
+    item = {
+        "id": f"ann_{aid}",
+        "title": title,
+        "text": text,
+        "created_at": now_str,
+        "author_id": uid,
+        "author_name": uname,
+        "readers": readers,
+    }
+    ANNOUNCEMENTS.setdefault("items", []).insert(0, item)
+    ANNOUNCEMENTS["items"] = ANNOUNCEMENTS["items"][:30]
+    save_announcements()
+
+    if notify and BOT_INSTANCE and CONFIG.get("bound"):
+        b = CONFIG["bound"]
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text=f"✅ Прочитал ({len(readers)})", callback_data=f"annread:{item['id']}")
+        ]])
+        body_txt = f"📢 <b>{html.escape(title)}</b>" + (f"\n\n{html.escape(text)}" if text else "")
+        try:
+            await retry(lambda: BOT_INSTANCE.send_message(
+                b["chat"],
+                body_txt,
+                message_thread_id=b["thread"],
+                reply_markup=kb,
+                parse_mode=ParseMode.HTML,
+            ))
+        except Exception:
+            logging.exception("Не удалось отправить объявление в группу")
+    return item
+
+
 async def api_post_announcements(request: web.Request):
-    """Объявления старосты с отслеживанием прочтения."""
+    """Объявления старосты (мгновенные и отложенные) с отслеживанием прочтения."""
     _, uid, uname, is_adm, err = await auth_member(request)
     if err:
         return err
@@ -1407,36 +1481,58 @@ async def api_post_announcements(request: web.Request):
         if not title:
             title = "Важное объявление"
 
-        aid = ANNOUNCEMENTS.get("next_id", 1)
-        ANNOUNCEMENTS["next_id"] = aid + 1
-        item = {
-            "id": f"ann_{aid}",
-            "title": title,
-            "text": text,
-            "created_at": datetime.now(TZ).strftime("%d.%m %H:%M"),
-            "author_id": uid,
-            "author_name": uname,
-            "readers": [{"id": uid, "name": uname, "at": datetime.now(TZ).strftime("%d.%m %H:%M")}],
-        }
-        ANNOUNCEMENTS.setdefault("items", []).insert(0, item)
-        ANNOUNCEMENTS["items"] = ANNOUNCEMENTS["items"][:30]
+        send_at = str(body.get("send_at", "")).strip()
+        notify = bool(body.get("notify", True))
+        if send_at:
+            try:
+                dt_sched = datetime.strptime(send_at, "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
+            except ValueError:
+                return web.json_response({"error": "Неверный формат даты/времени отложенной отправки"}, status=400)
+            if dt_sched > datetime.now(TZ):
+                sid = ANNOUNCEMENTS.get("next_id", 1)
+                ANNOUNCEMENTS["next_id"] = sid + 1
+                ANNOUNCEMENTS.setdefault("scheduled", []).append({
+                    "id": f"sann_{sid}",
+                    "title": title,
+                    "text": text,
+                    "send_at": send_at,
+                    "send_at_disp": dt_sched.strftime("%d.%m %H:%M"),
+                    "notify": notify,
+                    "author_id": uid,
+                    "author_name": uname,
+                })
+                ANNOUNCEMENTS["scheduled"].sort(key=lambda x: x.get("send_at", ""))
+                save_announcements()
+                return web.json_response({
+                    "ok": True,
+                    "scheduled": True,
+                    "announcements": ANNOUNCEMENTS["items"],
+                    "scheduled_announcements": ANNOUNCEMENTS.get("scheduled", []),
+                })
+
+        await _publish_announcement_item(title, text, uid, uname, notify=notify)
+
+    elif action == "delete_scheduled":
+        if not is_adm:
+            return web.json_response({"error": "Только для админов"}, status=403)
+        sid = str(body.get("id", ""))
+        ANNOUNCEMENTS["scheduled"] = [x for x in ANNOUNCEMENTS.get("scheduled", []) if x.get("id") != sid]
         save_announcements()
 
-        if body.get("notify", True) and BOT_INSTANCE and CONFIG.get("bound"):
-            b = CONFIG["bound"]
-            kb = InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text="✅ Прочитал (1)", callback_data=f"annread:{item['id']}")
-            ]])
-            try:
-                await retry(lambda: BOT_INSTANCE.send_message(
-                    b["chat"],
-                    f"📢 <b>{html.escape(title)}</b>\n\n{html.escape(text)}",
-                    message_thread_id=b["thread"],
-                    reply_markup=kb,
-                    parse_mode=ParseMode.HTML,
-                ))
-            except Exception:
-                logging.exception("Не удалось отправить объявление в группу")
+    elif action == "publish_scheduled_now":
+        if not is_adm:
+            return web.json_response({"error": "Только для админов"}, status=403)
+        sid = str(body.get("id", ""))
+        target = next((x for x in ANNOUNCEMENTS.get("scheduled", []) if x.get("id") == sid), None)
+        if target:
+            ANNOUNCEMENTS["scheduled"] = [x for x in ANNOUNCEMENTS.get("scheduled", []) if x.get("id") != sid]
+            await _publish_announcement_item(
+                target.get("title", "Объявление"),
+                target.get("text", ""),
+                target.get("author_id") or uid,
+                target.get("author_name") or uname,
+                notify=bool(target.get("notify", True)),
+            )
 
     elif action == "read":
         ann_id = str(body.get("id", ""))
@@ -1458,7 +1554,166 @@ async def api_post_announcements(request: web.Request):
     else:
         return web.json_response({"error": "Неизвестное действие"}, status=400)
 
-    return web.json_response({"ok": True, "announcements": ANNOUNCEMENTS["items"]})
+    return web.json_response({
+        "ok": True,
+        "announcements": ANNOUNCEMENTS["items"],
+        "scheduled_announcements": ANNOUNCEMENTS.get("scheduled", []) if is_adm else [],
+    })
+
+
+async def api_post_admin(request: web.Request):
+    """Панель рассылок, быстрые алерты, управление админами/правами и инструменты нового семестра."""
+    _, uid, uname, is_adm, err = await auth_member(request)
+    if err:
+        return err
+    if not is_adm:
+        return web.json_response({"error": "Доступно только админам"}, status=403)
+
+    body = await request.json()
+    action = body.get("action")
+
+    if action == "update_broadcasts":
+        for key, en_k, tm_k, default_t in (
+            ("morning", "morning_enabled", "morning_time", "08:00"),
+            ("reminders", "reminders_enabled", "reminders_time", "20:00"),
+            ("weekly_digest", "digest_enabled", "digest_time", "19:00"),
+        ):
+            cfg = CONFIG.setdefault(key, {"enabled": True, "time": default_t, "last": ""})
+            if en_k in body:
+                cfg["enabled"] = bool(body[en_k])
+            if tm_k in body:
+                t_val = str(body[tm_k] or "").strip()
+                mt = TIME_RE.match(t_val)
+                if not mt:
+                    return web.json_response({"error": f"Неверный формат времени ({t_val})"}, status=400)
+                norm = f"{int(mt.group(1)):02d}:{mt.group(2)}"
+                if cfg.get("time") != norm:
+                    cfg["time"] = norm
+                    cfg["last"] = ""
+        save_config()
+        return web.json_response({"ok": True, "admin_panel": build_admin_panel_state()})
+
+    if action == "send_broadcast_now":
+        kind = str(body.get("kind", "")).strip()
+        b = CONFIG.get("bound")
+        if not b or not BOT_INSTANCE:
+            return web.json_response({"error": "Сначала привяжи топик командой /bind в группе"}, status=400)
+        today = datetime.now(TZ).date()
+        if kind == "morning":
+            text = build_morning(today)
+            if not text:
+                return web.json_response({"error": "На сегодня нет пар и событий для утренней сводки"}, status=400)
+        elif kind == "reminders":
+            text = build_evening_reminders(today)
+            if not text:
+                return web.json_response({"error": "На завтра нет напоминаний (заметок, ДЗ и зачётов)"}, status=400)
+        elif kind == "digest":
+            next_mon = today if today.weekday() == 0 else today + timedelta(days=(7 - today.weekday()))
+            text = build_weekly_digest(next_mon)
+        else:
+            return web.json_response({"error": "Неизвестный тип рассылки"}, status=400)
+        await post(BOT_INSTANCE, b["chat"], b["thread"], text)
+        return web.json_response({"ok": True, "message": "Отправлено в группу ✓"})
+
+    if action == "send_alert":
+        b = CONFIG.get("bound")
+        if not b or not BOT_INSTANCE:
+            return web.json_response({"error": "Сначала привяжи топик командой /bind в группе"}, status=400)
+        kind = str(body.get("kind", "custom")).strip()
+        detail = str(body.get("text", "")).strip()[:500]
+        templates = {
+            "late": ("⏱ <b>Преподаватель опаздывает</b>", "Ждём начала пары."),
+            "room": ("🚪 <b>Срочная смена аудитории</b>", "Проверьте новое место проведения пары!"),
+            "rollcall": ("🙋 <b>На паре перекличка!</b>", "Кто рядом — срочно подходите в аудиторию."),
+            "custom": ("⚠️ <b>Срочное сообщение</b>", ""),
+        }
+        head, fallback = templates.get(kind, templates["custom"])
+        msg_body = detail or fallback
+        if not msg_body:
+            return web.json_response({"error": "Введи текст алерта"}, status=400)
+        await post(BOT_INSTANCE, b["chat"], b["thread"], f"{head}\n{html.escape(msg_body)}")
+        return web.json_response({"ok": True, "message": "Алерт отправлен в группу ✓"})
+
+    if action == "set_protect_delete":
+        CONFIG["protect_delete"] = bool(body.get("enabled"))
+        save_config()
+        return web.json_response({
+            "ok": True,
+            "protect_delete": CONFIG["protect_delete"],
+            "admin_panel": build_admin_panel_state(),
+        })
+
+    if action == "add_admin":
+        raw_id = str(body.get("user_id", "")).strip()
+        if not raw_id.isdigit():
+            return web.json_response({"error": "Укажи числовой Telegram ID"}, status=400)
+        new_uid = int(raw_id)
+        label = str(body.get("name", "")).strip()[:80]
+        if new_uid not in all_admin_ids():
+            CONFIG.setdefault("admins", []).append(new_uid)
+        if label:
+            CONFIG.setdefault("admin_names", {})[str(new_uid)] = label
+        save_config()
+        return web.json_response({
+            "ok": True,
+            "admins": sorted(all_admin_ids()),
+            "admin_panel": build_admin_panel_state(),
+        })
+
+    if action == "del_admin":
+        raw_id = str(body.get("user_id", "")).strip()
+        if not raw_id.isdigit():
+            return web.json_response({"error": "Неверный ID"}, status=400)
+        del_uid = int(raw_id)
+        if del_uid in OWNER_IDS:
+            return web.json_response({"error": "Создателя бота нельзя удалить из Mini App"}, status=400)
+        if del_uid in CONFIG.get("admins", []):
+            CONFIG["admins"].remove(del_uid)
+            save_config()
+        return web.json_response({
+            "ok": True,
+            "admins": sorted(all_admin_ids()),
+            "admin_panel": build_admin_panel_state(),
+        })
+
+    if action == "copy_week":
+        src_w = str(body.get("from_week", ""))
+        dst_w = str(body.get("to_week", ""))
+        if src_w not in ("even", "odd") or dst_w not in ("even", "odd") or src_w == dst_w:
+            return web.json_response({"error": "Некорректные недели для копирования"}, status=400)
+        SCHEDULE[dst_w] = copy.deepcopy(SCHEDULE.get(src_w, {}))
+        save_schedule_file()
+        return web.json_response({
+            "ok": True,
+            "schedule": {k: {str(d): [list(x) for x in v] for d, v in days.items()} for k, days in SCHEDULE.items()},
+        })
+
+    if action == "replace_room":
+        old_room = str(body.get("old_room", "")).strip()
+        new_room = str(body.get("new_room", "")).strip()[:60]
+        subj_filter = str(body.get("subject", "")).strip()
+        if not old_room or not new_room:
+            return web.json_response({"error": "Укажи старую и новую аудиторию"}, status=400)
+        replaced = 0
+        for wk in ("even", "odd"):
+            for d_idx, lessons in SCHEDULE.get(wk, {}).items():
+                new_list = []
+                for t, subj, room in lessons:
+                    if room.strip().lower() == old_room.lower() and (not subj_filter or subj == subj_filter):
+                        new_list.append((t, subj, new_room))
+                        replaced += 1
+                    else:
+                        new_list.append((t, subj, room))
+                SCHEDULE[wk][d_idx] = new_list
+        if replaced > 0:
+            save_schedule_file()
+        return web.json_response({
+            "ok": True,
+            "replaced": replaced,
+            "schedule": {k: {str(d): [list(x) for x in v] for d, v in days.items()} for k, days in SCHEDULE.items()},
+        })
+
+    return web.json_response({"error": "Неизвестное действие"}, status=400)
 
 
 async def api_post_activity(request: web.Request):
@@ -4433,12 +4688,33 @@ async def weekly_digest_tick(bot: Bot):
     await post(bot, b["chat"], b["thread"], build_weekly_digest(next_monday))
 
 
+async def scheduled_announcements_tick():
+    """Публикует отложенные объявления, когда наступило их время."""
+    sched = ANNOUNCEMENTS.get("scheduled", [])
+    if not sched:
+        return
+    now_key = datetime.now(TZ).strftime("%Y-%m-%d %H:%M")
+    due = [x for x in sched if x.get("send_at", "") <= now_key]
+    if not due:
+        return
+    ANNOUNCEMENTS["scheduled"] = [x for x in sched if x.get("send_at", "") > now_key]
+    for it in due:
+        await _publish_announcement_item(
+            it.get("title", "Объявление"),
+            it.get("text", ""),
+            it.get("author_id"),
+            it.get("author_name", "Староста"),
+            notify=bool(it.get("notify", True)),
+        )
+
+
 async def scheduler_loop(bot: Bot):
     while True:
         try:
             await morning_tick(bot)
             await evening_tick(bot)
             await weekly_digest_tick(bot)
+            await scheduled_announcements_tick()
             await moodle_tick()
         except Exception:
             logging.exception("Ошибка планировщика")
@@ -4463,6 +4739,7 @@ async def main():
     app.router.add_post("/api/extra_lessons", api_post_extra_lessons)
     app.router.add_post("/api/announcements", api_post_announcements)
     app.router.add_post("/api/activity", api_post_activity)
+    app.router.add_post("/api/admin", api_post_admin)
     app.router.add_post("/api/cancel", api_post_cancel)
     app.router.add_post("/api/events", api_post_events)
     app.router.add_post("/api/lesson_notes", api_post_lesson_notes)
