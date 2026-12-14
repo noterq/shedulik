@@ -103,6 +103,9 @@ TOPICS: dict = jload("topics.json", {"next_id": 1, "lists": []})
 TEAMS: dict = jload("teams.json", {"next_id": 1, "items": []})
 LECTURES: dict = jload("lectures.json", {"next_id": 1, "items": []})
 LESSON_NOTES: dict = jload("lesson_notes.json", {"next_id": 1, "by_key": {}})
+EXTRA_LESSONS: dict = jload("extra_lessons.json", {"next_id": 1, "items": []})
+ANNOUNCEMENTS: dict = jload("announcements.json", {"next_id": 1, "items": []})
+ACTIVITY: dict = jload("activity.json", {"visits": {}, "material_views": {}})
 FILES_INDEX: dict = jload("files_index.json", {})
 MOODLE_STATE: dict = jload("moodle_state.json", {"seen_uids": {}, "last_sync": 0})
 
@@ -114,6 +117,7 @@ CONFIG: dict = {
     "moodle_url": MOODLE_ICS_ENV,
     "morning": {"enabled": True, "time": "08:00", "last": ""},
     "reminders": {"enabled": True, "time": "20:00", "last": ""},
+    "weekly_digest": {"enabled": True, "time": "19:00", "last": ""},
     "anchor": {"monday": "2026-11-16", "even": True},
 }
 _loaded = jload("config.json", {})
@@ -296,6 +300,12 @@ def _sanitize_payload_for_github(payload: dict) -> dict:
         for f in hw.get("files", []):
             f.pop("tg_file_id", None)
 
+    for ann in safe.get("announcements", []):
+        ann.pop("author_id", None)
+        ann.pop("author_name", None)
+        readers = ann.get("readers", [])
+        ann["readers"] = [{"id": 0, "name": f"Участник {i + 1}"} for i in range(len(readers))]
+
     return safe
 
 
@@ -307,6 +317,7 @@ def build_public_payload(for_github: bool = False) -> dict:
             k: {str(d): [list(x) for x in v] for d, v in days.items()}
             for k, days in SCHEDULE.items()
         },
+        "extra_lessons": EXTRA_LESSONS["items"],
         "cancellations": CANCELS,
         "events": EVENTS["items"],
         "lesson_notes": LESSON_NOTES.get("by_key", {}),
@@ -316,6 +327,7 @@ def build_public_payload(for_github: bool = False) -> dict:
         "topic_lists": TOPICS["lists"],
         "teams": TEAMS["items"],
         "lectures": LECTURES["items"],
+        "announcements": ANNOUNCEMENTS["items"],
     }
     return _sanitize_payload_for_github(payload) if for_github else payload
 
@@ -408,6 +420,109 @@ def save_lectures():
 def save_lesson_notes():
     jsave("lesson_notes.json", LESSON_NOTES)
     trigger_sync()
+
+
+def save_extra_lessons():
+    jsave("extra_lessons.json", EXTRA_LESSONS)
+    trigger_sync()
+
+
+def save_announcements():
+    jsave("announcements.json", ANNOUNCEMENTS)
+    trigger_sync()
+
+
+def save_activity():
+    jsave("activity.json", ACTIVITY)
+
+
+def record_visit(uid: int | None, uname: str) -> None:
+    if not uid:
+        return
+    today = datetime.now(TZ).date()
+    today_iso = today.isoformat()
+    visits = ACTIVITY.setdefault("visits", {})
+    day_map = visits.setdefault(today_iso, {})
+    key = str(uid)
+    changed = False
+    if day_map.get(key) != uname:
+        day_map[key] = uname
+        changed = True
+    cutoff = (today - timedelta(days=30)).isoformat()
+    for d_k in list(visits.keys()):
+        if d_k < cutoff:
+            visits.pop(d_k, None)
+            changed = True
+    if changed:
+        save_activity()
+
+
+def build_activity_stats() -> dict:
+    today = datetime.now(TZ).date()
+    visits = ACTIVITY.get("visits", {})
+    daily = []
+    wau_ids: set[str] = set()
+    for offset in range(6, -1, -1):
+        d = today - timedelta(days=offset)
+        d_iso = d.isoformat()
+        day_map = visits.get(d_iso, {})
+        if isinstance(day_map, dict):
+            wau_ids.update(day_map.keys())
+            cnt = len(day_map)
+        else:
+            cnt = 0
+        daily.append({"date": d.strftime("%d.%m"), "day": DAYS_SHORT[d.weekday()], "count": cnt})
+
+    today_map = visits.get(today.isoformat(), {})
+    dau = len(today_map) if isinstance(today_map, dict) else 0
+
+    views_map = ACTIVITY.get("material_views", {})
+    total_views = sum(int(v or 0) for v in views_map.values())
+    lec_by_id = {x.get("id"): x for x in LECTURES.get("items", [])}
+    top_materials = []
+    for lid, vcnt in sorted(views_map.items(), key=lambda kv: int(kv[1] or 0), reverse=True):
+        lec = lec_by_id.get(lid)
+        if not lec or int(vcnt or 0) <= 0:
+            continue
+        top_materials.append({
+            "id": lid,
+            "title": lec.get("title", "Материал"),
+            "subject": lec.get("subject", ""),
+            "views": int(vcnt),
+        })
+        if len(top_materials) >= 5:
+            break
+
+    contrib: dict[str, dict] = {}
+
+    def _bump(raw_name: str, field: str):
+        name = str(raw_name or "").strip()
+        if not name or name.startswith("Moodle") or name in ("Telegram", "Админ"):
+            return
+        clean = re.sub(r"\s*\(топик\)$", "", name).strip()
+        row = contrib.setdefault(clean, {"name": clean, "materials": 0, "hw": 0, "notes": 0, "total": 0})
+        row[field] += 1
+        row["total"] += 1
+
+    for lec in LECTURES.get("items", []):
+        _bump(lec.get("author_name", ""), "materials")
+    for lg in HW_LOGS.get("items", []):
+        if lg.get("action") in ("add", "batch_add"):
+            _bump(lg.get("user_name", ""), "hw")
+    for notes in LESSON_NOTES.get("by_key", {}).values():
+        for nt in notes:
+            _bump(nt.get("author_name", ""), "notes")
+
+    top_contributors = sorted(contrib.values(), key=lambda x: x["total"], reverse=True)[:5]
+
+    return {
+        "dau": dau,
+        "wau": len(wau_ids),
+        "total_views": total_views,
+        "daily": daily,
+        "top_materials": top_materials,
+        "top_contributors": top_contributors,
+    }
 
 
 # ───────────────────────── расписание (schedule.json) ─────────────────────────
@@ -632,6 +747,9 @@ async def api_get_data(request: web.Request):
     is_adm = bool(uid and uid in all_admin_ids())
     is_mem = bool(is_adm or (uid and await is_group_member(uid)))
 
+    if uid and is_mem:
+        record_visit(uid, format_tg_user(user))
+
     # Посторонним отдаём обезличенную версию данных
     payload = build_public_payload(for_github=not is_mem)
     payload["is_admin"] = is_adm
@@ -641,6 +759,7 @@ async def api_get_data(request: web.Request):
     payload["moodle_connected"] = bool(CONFIG.get("moodle_url") or MOODLE_ICS_ENV) if is_adm else False
     payload["moodle_last_sync"] = int(MOODLE_STATE.get("last_sync", 0)) if is_adm else 0
     payload["hw_logs"] = HW_LOGS.get("items", [])[:100] if is_adm else []
+    payload["activity_stats"] = build_activity_stats() if is_adm else None
     return web.json_response(payload)
 
 
@@ -1186,6 +1305,185 @@ async def api_post_schedule(request: web.Request):
         "anchor": CONFIG["anchor"],
         "schedule": {k: {str(d): [list(x) for x in v] for d, v in days.items()} for k, days in SCHEDULE.items()},
     })
+
+
+async def api_post_extra_lessons(request: web.Request):
+    """Разовые пары и переносы на конкретную дату без поломки постоянного расписания (только админы)."""
+    user = verify_telegram_init_data(request.headers.get("X-Telegram-Init-Data", ""))
+    uid = int(user["id"]) if user and "id" in user else None
+    if not uid or uid not in all_admin_ids():
+        return web.json_response({"error": "Только админы могут добавлять разовые пары и переносы"}, status=403)
+
+    body = await request.json()
+    action = body.get("action")
+
+    if action == "add":
+        iso_date = str(body.get("date", "")).strip()
+        t_str = str(body.get("time", "")).strip()
+        subject = str(body.get("subject", "")).strip()[:120]
+        room = str(body.get("room", "")).strip()[:60]
+        kind = str(body.get("kind", "extra")).strip()
+        if kind not in ("extra", "move"):
+            kind = "extra"
+        note = str(body.get("note", "")).strip()[:200]
+        try:
+            d_obj = date.fromisoformat(iso_date)
+        except ValueError:
+            return web.json_response({"error": "Укажи корректную дату"}, status=400)
+        if not TIME_RE.match(t_str):
+            return web.json_response({"error": "Укажи время в формате ЧЧ:ММ"}, status=400)
+        h, mi = map(int, t_str.split(":"))
+        t_norm = f"{h:02d}:{mi:02d}"
+        if not subject:
+            return web.json_response({"error": "Укажи предмет"}, status=400)
+
+        # Если это перенос с конкретной существующей пары — автоматически отменяем исходный слот
+        c_from_date = str(body.get("cancel_from_date", "")).strip()
+        c_from_time = str(body.get("cancel_from_time", "")).strip()
+        if kind == "move" and c_from_date and c_from_time:
+            CANCELS[f"{c_from_date}|{c_from_time}"] = f"Перенесено на {d_obj:%d.%m} {t_norm}"
+            save_cancels()
+
+        eid = EXTRA_LESSONS.get("next_id", 1)
+        EXTRA_LESSONS["next_id"] = eid + 1
+        item = {
+            "id": f"exl_{eid}",
+            "date": iso_date,
+            "time": t_norm,
+            "subject": subject,
+            "room": room,
+            "kind": kind,
+            "note": note,
+        }
+        EXTRA_LESSONS.setdefault("items", []).append(item)
+        # Подчищаем старые разовые пары старше 30 дней
+        cutoff = (datetime.now(TZ).date() - timedelta(days=30)).isoformat()
+        EXTRA_LESSONS["items"] = [x for x in EXTRA_LESSONS["items"] if x.get("date", "") >= cutoff]
+        save_extra_lessons()
+
+        if body.get("notify") and BOT_INSTANCE and CONFIG.get("bound"):
+            b = CONFIG["bound"]
+            badge = "🔁 <b>Перенос пары</b>" if kind == "move" else "➕ <b>Разовая пара / консультация</b>"
+            room_s = f" · ауд. {html.escape(room)}" if room else ""
+            note_s = f"\n<i>{html.escape(note)}</i>" if note else ""
+            await post(
+                BOT_INSTANCE, b["chat"], b["thread"],
+                f"{badge}\n"
+                f"📅 {DAYS_SHORT[d_obj.weekday()]} {d_obj:%d.%m} в <b>{t_norm}</b>\n"
+                f"📚 {html.escape(subject)}{room_s}{note_s}",
+            )
+
+    elif action == "delete":
+        item_id = str(body.get("id", ""))
+        EXTRA_LESSONS["items"] = [x for x in EXTRA_LESSONS.get("items", []) if x.get("id") != item_id]
+        save_extra_lessons()
+
+    else:
+        return web.json_response({"error": "Неизвестное действие"}, status=400)
+
+    return web.json_response({
+        "ok": True,
+        "extra_lessons": EXTRA_LESSONS["items"],
+        "cancellations": CANCELS,
+    })
+
+
+async def api_post_announcements(request: web.Request):
+    """Объявления старосты с отслеживанием прочтения."""
+    _, uid, uname, is_adm, err = await auth_member(request)
+    if err:
+        return err
+
+    body = await request.json()
+    action = body.get("action")
+
+    if action == "add":
+        if not is_adm:
+            return web.json_response({"error": "Создавать объявления могут только админы"}, status=403)
+        title = str(body.get("title", "")).strip()[:120]
+        text = str(body.get("text", "")).strip()[:1200]
+        if not title and not text:
+            return web.json_response({"error": "Напиши заголовок или текст объявления"}, status=400)
+        if not title:
+            title = "Важное объявление"
+
+        aid = ANNOUNCEMENTS.get("next_id", 1)
+        ANNOUNCEMENTS["next_id"] = aid + 1
+        item = {
+            "id": f"ann_{aid}",
+            "title": title,
+            "text": text,
+            "created_at": datetime.now(TZ).strftime("%d.%m %H:%M"),
+            "author_id": uid,
+            "author_name": uname,
+            "readers": [{"id": uid, "name": uname, "at": datetime.now(TZ).strftime("%d.%m %H:%M")}],
+        }
+        ANNOUNCEMENTS.setdefault("items", []).insert(0, item)
+        ANNOUNCEMENTS["items"] = ANNOUNCEMENTS["items"][:30]
+        save_announcements()
+
+        if body.get("notify", True) and BOT_INSTANCE and CONFIG.get("bound"):
+            b = CONFIG["bound"]
+            kb = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="✅ Прочитал (1)", callback_data=f"annread:{item['id']}")
+            ]])
+            try:
+                await retry(lambda: BOT_INSTANCE.send_message(
+                    b["chat"],
+                    f"📢 <b>{html.escape(title)}</b>\n\n{html.escape(text)}",
+                    message_thread_id=b["thread"],
+                    reply_markup=kb,
+                    parse_mode=ParseMode.HTML,
+                ))
+            except Exception:
+                logging.exception("Не удалось отправить объявление в группу")
+
+    elif action == "read":
+        ann_id = str(body.get("id", ""))
+        for item in ANNOUNCEMENTS.get("items", []):
+            if item.get("id") == ann_id:
+                readers = item.setdefault("readers", [])
+                if not any(int(r.get("id", 0)) == uid for r in readers):
+                    readers.append({"id": uid, "name": uname, "at": datetime.now(TZ).strftime("%d.%m %H:%M")})
+                    save_announcements()
+                break
+
+    elif action == "delete":
+        if not is_adm:
+            return web.json_response({"error": "Удалять объявления могут только админы"}, status=403)
+        ann_id = str(body.get("id", ""))
+        ANNOUNCEMENTS["items"] = [x for x in ANNOUNCEMENTS.get("items", []) if x.get("id") != ann_id]
+        save_announcements()
+
+    else:
+        return web.json_response({"error": "Неизвестное действие"}, status=400)
+
+    return web.json_response({"ok": True, "announcements": ANNOUNCEMENTS["items"]})
+
+
+async def api_post_activity(request: web.Request):
+    """Учёт просмотров материалов и выдача статистики активности для админов."""
+    _, uid, uname, is_adm, err = await auth_member(request)
+    if err:
+        return err
+
+    body = await request.json()
+    action = body.get("action")
+
+    if action == "view_material":
+        lid = str(body.get("id", "")).strip()
+        if lid:
+            views = ACTIVITY.setdefault("material_views", {})
+            views[lid] = int(views.get(lid, 0) or 0) + 1
+            save_activity()
+        return web.json_response({"ok": True})
+
+    if action == "stats":
+        if not is_adm:
+            return web.json_response({"error": "Только для админов"}, status=403)
+        return web.json_response({"ok": True, "activity_stats": build_activity_stats()})
+
+    return web.json_response({"error": "Неизвестное действие"}, status=400)
 
 
 async def api_post_cancel(request: web.Request):
@@ -1860,6 +2158,19 @@ def lessons_on(d: date):
         h, m = map(int, t.split(":"))
         start = datetime(d.year, d.month, d.day, h, m, tzinfo=TZ)
         out.append((start, start + timedelta(minutes=LESSON_MINUTES), name, room))
+    iso = d.isoformat()
+    for exl in EXTRA_LESSONS.get("items", []):
+        if exl.get("date") != iso:
+            continue
+        t = exl.get("time", "")
+        if not TIME_RE.match(t):
+            continue
+        h, m = map(int, t.split(":"))
+        start = datetime(d.year, d.month, d.day, h, m, tzinfo=TZ)
+        tag = "🔁 " if exl.get("kind") == "move" else "➕ "
+        subj = f"{tag}{exl.get('subject', '')}"
+        out.append((start, start + timedelta(minutes=LESSON_MINUTES), subj, exl.get("room", "")))
+    out.sort(key=lambda x: x[0])
     return out
 
 
@@ -2130,6 +2441,98 @@ def build_evening_reminders(today: date) -> str | None:
     return "🌙 <b>Напоминания на завтра</b>\n\n" + "\n\n".join(sections)
 
 
+def build_weekly_digest(next_monday: date) -> str:
+    """Еженедельный дайджест на предстоящую неделю (отправляется в воскресенье вечером)."""
+    next_sunday = next_monday + timedelta(days=6)
+    end_14 = next_monday + timedelta(days=13)
+    mon_iso = next_monday.isoformat()
+    sun_iso = next_sunday.isoformat()
+    end14_iso = end_14.isoformat()
+
+    lines = [
+        f"🗓 <b>Дайджест на неделю ({next_monday:%d.%m}–{next_sunday:%d.%m})</b>",
+        f"Неделя: <b>{week_title(next_monday)}</b>",
+        "",
+    ]
+
+    # 1. Сводка по дням + контрольные/заметки/разовые пары
+    day_rows = []
+    important_notes = []
+    for i in range(6):
+        d = next_monday + timedelta(days=i)
+        ls = lessons_on(d)
+        active = [x for x in ls if cancel_reason(x[0]) is None]
+        if not active:
+            day_rows.append(f"• <b>{DAYS_SHORT[i]} {d:%d.%m}</b> — пар нет")
+        else:
+            first_s = active[0][0]
+            last_s = active[-1][0]
+            last_end = BELL_END_BY_START.get(f"{last_s:%H:%M}") or f"{(last_s + timedelta(minutes=LESSON_MINUTES)):%H:%M}"
+            canc_cnt = len(ls) - len(active)
+            tail = f" (отменено: {canc_cnt})" if canc_cnt else ""
+            day_rows.append(f"• <b>{DAYS_SHORT[i]} {d:%d.%m}</b> — {len(active)} пар ({first_s:%H:%M}–{last_end}){tail}")
+        for s, _, subj, _ in active:
+            for nt in lesson_notes_for(s):
+                icon, lbl = NOTE_TAG_META.get(nt.get("tag", "note"), ("📝", "Заметка"))
+                important_notes.append(
+                    f"• {icon} {DAYS_SHORT[i]} {d:%d.%m} {s:%H:%M} ({html.escape(subj)}): "
+                    f"<b>{lbl}</b> — {html.escape(nt.get('text', ''))}"
+                )
+
+    lines.append("<b>📅 Расписание:</b>")
+    lines.extend(day_rows)
+
+    if important_notes:
+        lines += ["", "<b>🔥 Заметки и контрольные на парах:</b>"]
+        lines.extend(important_notes[:12])
+
+    # 2. ДЗ на неделю
+    week_hw = []
+    for h in HOMEWORK.get("items", []):
+        iso = hw_deadline_iso(h)
+        if iso and mon_iso <= iso <= sun_iso:
+            week_hw.append((iso, h.get("deadline_time", "23:59"), h))
+    week_hw.sort(key=lambda x: (x[0], x[1]))
+    if week_hw:
+        lines += ["", "<b>📚 ДЗ на этой неделе:</b>"]
+        for _, _, h in week_hw[:12]:
+            first_ln = h.get("text", "").splitlines()[0][:110]
+            lines.append(
+                f"• <b>{html.escape(h.get('subject', ''))}</b> (до {html.escape(h.get('deadline', ''))}): "
+                f"{html.escape(first_ln)}"
+            )
+
+    # 3. Зачёты в ближайшие 14 дней
+    soon_exams = sorted(
+        [ex for ex in EXAMS.get("items", []) if mon_iso <= ex.get("date", "") <= end14_iso],
+        key=lambda x: x.get("date", ""),
+    )
+    if soon_exams:
+        lines += ["", "<b>🎓 Зачёты в ближайшие 2 недели:</b>"]
+        for ex in soon_exams[:8]:
+            ed = date.fromisoformat(ex["date"])
+            room_s = f" · ауд. {html.escape(ex['room'])}" if ex.get("room") else ""
+            lines.append(
+                f"• {ed:%d.%m} ({DAYS_SHORT[ed.weekday()]}) — <b>{html.escape(ex.get('subject', ''))}</b> "
+                f"({html.escape(ex.get('type', 'Зачёт'))}{room_s})"
+            )
+
+    # 4. События недели (/note, /deadline)
+    week_ev = sorted(
+        [e for e in EVENTS.get("items", []) if mon_iso <= e.get("date", "") <= sun_iso],
+        key=lambda e: (e["date"], e.get("time") or "99:99"),
+    )
+    if week_ev:
+        lines += ["", "<b>📌 События недели:</b>"]
+        for e in week_ev[:10]:
+            ed = date.fromisoformat(e["date"])
+            icon = "‼️" if e.get("kind") == "deadline" else "📝"
+            tm = f" {e['time']}" if e.get("time") else ""
+            lines.append(f"• {icon} {ed:%d.%m} ({DAYS_SHORT[ed.weekday()]}){tm} — {html.escape(e.get('text', ''))}")
+
+    return "\n".join(lines)[:3950]
+
+
 def build_list(today: date) -> str:
     today_iso = today.isoformat()
     ev_items = sorted([e for e in EVENTS["items"] if e["date"] >= today_iso],
@@ -2369,6 +2772,7 @@ HELP_TEXT = (
     "/syncmoodle — проверить новые ДЗ в Moodle прямо сейчас\n"
     "/morning <code>ЧЧ:ММ</code> | <code>off</code> | <code>on</code> — утренняя сводка\n"
     "/reminders <code>ЧЧ:ММ</code> | <code>off</code> | <code>on</code> — вечерние напоминания\n"
+    "/digest <code>ЧЧ:ММ</code> | <code>on</code> | <code>off</code> | <code>now</code> — воскресный дайджест недели\n"
     "/reload — перечитать schedule.json\n"
     "/addadmin, /deladmin, /admins — управление админами"
 )
@@ -2842,6 +3246,72 @@ async def cmd_reminders(message: Message, command: CommandObject):
         text = f"🌙 Вечерние напоминания включены, время {r['time']}."
     save_config()
     await retry(lambda: message.answer(text))
+
+
+@dp.message(Command("digest"))
+async def cmd_digest(message: Message, command: CommandObject):
+    """Управление воскресным дайджестом на неделю: /digest [19:00 | on | off | now]."""
+    d_cfg = CONFIG.setdefault("weekly_digest", {"enabled": True, "time": "19:00", "last": ""})
+    arg = (command.args or "").strip().lower()
+    if not arg:
+        state = f"включён (по воскресеньям в {d_cfg['time']})" if d_cfg.get("enabled") else "выключен"
+        bound = "" if CONFIG["bound"] else "\n⚠️ Топик не привязан — отправь /bind в нужном топике."
+        await retry(lambda: message.answer(f"🗓 Воскресный дайджест недели: {state}.{bound}\nОтправить сейчас: /digest now"))
+        return
+    if not await require_admin(message):
+        return
+    if arg in ("now", "сейчас", "test"):
+        today = datetime.now(TZ).date()
+        next_mon = today + timedelta(days=(7 - today.weekday()) % 7 or 7)
+        if today.weekday() == 0:
+            next_mon = today
+        await retry(lambda: message.answer(build_weekly_digest(next_mon), parse_mode=ParseMode.HTML))
+        return
+    if arg in ("off", "выкл"):
+        d_cfg["enabled"] = False
+        text = "🗓 Воскресный дайджест выключен."
+    elif arg in ("on", "вкл"):
+        d_cfg["enabled"] = True
+        text = f"🗓 Воскресный дайджест включён (воскресенье, {d_cfg['time']})."
+    else:
+        mt = TIME_RE.match(arg)
+        if not mt:
+            await retry(lambda: message.answer("Формат: /digest 19:00, /digest on, /digest off или /digest now"))
+            return
+        d_cfg["time"] = f"{int(mt.group(1)):02d}:{mt.group(2)}"
+        d_cfg["enabled"] = True
+        d_cfg["last"] = ""
+        text = f"🗓 Воскресный дайджест включён (воскресенье, {d_cfg['time']})."
+    save_config()
+    await retry(lambda: message.answer(text))
+
+
+@dp.callback_query(F.data.startswith("annread:"))
+async def on_announcement_read_cb(call: CallbackQuery):
+    """Кнопка «Прочитал» под объявлением старосты прямо в чате группы."""
+    ann_id = call.data.split(":", 1)[1]
+    target = next((x for x in ANNOUNCEMENTS.get("items", []) if x.get("id") == ann_id), None)
+    if not target:
+        await safe_answer(call, "Объявление уже удалено")
+        return
+    u = call.from_user
+    uid = u.id
+    uname = f"{u.full_name} (@{u.username})" if u.username else u.full_name
+    readers = target.setdefault("readers", [])
+    already = any(int(r.get("id", 0)) == uid for r in readers)
+    if not already:
+        readers.append({"id": uid, "name": uname, "at": datetime.now(TZ).strftime("%d.%m %H:%M")})
+        save_announcements()
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text=f"✅ Прочитал ({len(readers)})", callback_data=f"annread:{ann_id}")
+        ]])
+        try:
+            await call.message.edit_reply_markup(reply_markup=kb)
+        except TelegramBadRequest:
+            pass
+        await safe_answer(call, "Отмечено как прочитанное ✓")
+    else:
+        await safe_answer(call, "Ты уже отметился ✓")
 
 
 @dp.message(Command("reload"))
@@ -3942,11 +4412,33 @@ async def evening_tick(bot: Bot):
         await post(bot, b["chat"], b["thread"], text)
 
 
+async def weekly_digest_tick(bot: Bot):
+    """Отправляет дайджест на предстоящую неделю по воскресеньям вечером."""
+    now = datetime.now(TZ)
+    today = now.date()
+    if today.weekday() != 6:  # только воскресенье
+        return
+    d_cfg = CONFIG.setdefault("weekly_digest", {"enabled": True, "time": "19:00", "last": ""})
+    b = CONFIG["bound"]
+    if not (d_cfg.get("enabled") and b) or d_cfg.get("last") == today.isoformat():
+        return
+    h, mi = map(int, d_cfg.get("time", "19:00").split(":"))
+    due = now.replace(hour=h, minute=mi, second=0, microsecond=0)
+    if not (due <= now < due + timedelta(hours=3)):
+        return
+
+    d_cfg["last"] = today.isoformat()
+    save_config()
+    next_monday = today + timedelta(days=1)
+    await post(bot, b["chat"], b["thread"], build_weekly_digest(next_monday))
+
+
 async def scheduler_loop(bot: Bot):
     while True:
         try:
             await morning_tick(bot)
             await evening_tick(bot)
+            await weekly_digest_tick(bot)
             await moodle_tick()
         except Exception:
             logging.exception("Ошибка планировщика")
@@ -3968,6 +4460,9 @@ async def main():
     app.router.add_post("/api/moodle", api_post_moodle)
     app.router.add_post("/api/exams", api_post_exams)
     app.router.add_post("/api/schedule", api_post_schedule)
+    app.router.add_post("/api/extra_lessons", api_post_extra_lessons)
+    app.router.add_post("/api/announcements", api_post_announcements)
+    app.router.add_post("/api/activity", api_post_activity)
     app.router.add_post("/api/cancel", api_post_cancel)
     app.router.add_post("/api/events", api_post_events)
     app.router.add_post("/api/lesson_notes", api_post_lesson_notes)
