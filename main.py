@@ -109,6 +109,7 @@ MOODLE_STATE: dict = jload("moodle_state.json", {"seen_uids": {}, "last_sync": 0
 CONFIG: dict = {
     "admins": [],
     "bound": None,
+    "hw_topic": None,
     "backup_chat": int(BACKUP_CHAT_ENV) if BACKUP_CHAT_ENV.lstrip("-").isdigit() else None,
     "moodle_url": MOODLE_ICS_ENV,
     "morning": {"enabled": True, "time": "08:00", "last": ""},
@@ -283,6 +284,12 @@ def _sanitize_payload_for_github(payload: dict) -> dict:
         tm.pop("author_id", None)
         members = tm.get("members", [])
         tm["members"] = [{"id": 0, "name": f"Участник {i + 1}"} for i in range(len(members))]
+
+    for hw in safe.get("homework", []):
+        hw.pop("author_id", None)
+        hw.pop("author_name", None)
+        hw.pop("tg_msg_key", None)
+        hw.pop("reply_msg_id", None)
 
     return safe
 
@@ -2304,6 +2311,8 @@ HELP_TEXT = (
     "/setweek <code>чёт|нечёт</code> — какая сейчас неделя\n"
     "/bind — привязать группу/топик (доступ + уведомления)\n"
     "/unbind — отключить привязку\n"
+    "/bindhw — привязать топик для автосбора ДЗ по слову «дз»\n"
+    "/unbindhw — отключить автосбор ДЗ из топика\n"
     "/setbackup <code>chat_id</code> — канал для бэкапа файлов\n"
     "/setmoodle <code>URL</code> | <code>off</code> — автосинхронизация ДЗ из Moodle\n"
     "/syncmoodle — проверить новые ДЗ в Moodle прямо сейчас\n"
@@ -2592,6 +2601,44 @@ async def cmd_unbind(message: Message):
     _MEMBER_CACHE.clear()
     save_config()
     await retry(lambda: message.answer("Привязка снята."))
+
+
+@dp.message(Command("bindhw"))
+async def cmd_bindhw(message: Message, command: CommandObject):
+    """Привязывает текущий топик (или чат) для автосбора ДЗ по ключевому слову «дз»."""
+    if not await require_admin(message):
+        return
+    arg = (command.args or "").strip().lower()
+    if arg in ("off", "none", "clear", "выкл"):
+        CONFIG["hw_topic"] = False
+        save_config()
+        await retry(lambda: message.answer("📚 Автосбор ДЗ из топика отключён."))
+        return
+
+    chat, thread = origin_of(message)
+    CONFIG["hw_topic"] = {"chat": chat, "thread": thread}
+    save_config()
+    where = "к этому топику" if thread else "к этому чату"
+    await retry(lambda: message.answer(
+        f"✅ Автосбор ДЗ привязан {where}!\n"
+        "Теперь любые сообщения со словом <b>дз</b> (или <code>#дз</code>, <code>д/з</code>) "
+        "будут автоматически добавляться в список ДЗ.\n\n"
+        "<i>Примеры:</i>\n"
+        "• <code>ДЗ матан до 18.12: решить №12–18</code>\n"
+        "• <code>#дз по истории на завтра — прочитать §5</code>\n"
+        "• <code>дз 20.12 БЖД | сделать презентацию</code>\n"
+        "<i>Отключить: /unbindhw</i>",
+        parse_mode=ParseMode.HTML,
+    ))
+
+
+@dp.message(Command("unbindhw"))
+async def cmd_unbindhw(message: Message):
+    if not await require_admin(message):
+        return
+    CONFIG["hw_topic"] = False
+    save_config()
+    await retry(lambda: message.answer("📚 Автосбор ДЗ из топика отключён."))
 
 
 @dp.message(Command("setbackup"))
@@ -3194,12 +3241,15 @@ async def sync_moodle_ics(notify_chat: bool = True) -> tuple[int, int, str]:
     return await import_moodle_ics_text(raw_ics, notify_chat=notify_chat)
 
 
-@dp.message(F.document)
+def _is_ics_document(message: Message) -> bool:
+    doc = message.document
+    return bool(doc and (doc.file_name or "").lower().endswith(".ics"))
+
+
+@dp.message(F.document, _is_ics_document)
 async def on_moodle_ics_document(message: Message):
     """Если админ присылает боту .ics файл из Moodle — автоматически импортируем ДЗ."""
     doc = message.document
-    if not doc or not (doc.file_name or "").lower().endswith(".ics"):
-        return
     if not await is_admin(message.bot, message.chat, message.from_user.id):
         return
     if doc.file_size and doc.file_size > 2_000_000:
@@ -3226,6 +3276,415 @@ async def on_moodle_ics_document(message: Message):
             f"✅ Импорт из Moodle (.ics) готов!\nНовых ДЗ: <b>{added}</b>, обновлено: <b>{updated}</b>.",
             parse_mode=ParseMode.HTML,
         ))
+
+
+# ───────────────────────── автосбор ДЗ из топика по ключевому слову «дз» ─────────────────────────
+
+HW_KEYWORD_RE = re.compile(r"(?<![\wа-яА-ЯёЁ])(?:#?дз|д/з)(?![\wа-яА-ЯёЁ])", re.IGNORECASE)
+HW_LEADING_KW_RE = re.compile(r"^(?:#?дз|д/з)(?![\wа-яА-ЯёЁ])\s*[:\-—–,\.]?\s*", re.IGNORECASE)
+HW_QUESTION_START_RE = re.compile(
+    r"^(?:а\s+)?(?:какое|какая|какие|что\s+(?:по|задали|там)|есть\s+ли|кто[\s\-]?(?:нибудь|знает)|"
+    r"скинь(?:те)?|подскажи(?:те)?|скажи(?:те)?|напомни(?:те)?)\b",
+    re.IGNORECASE,
+)
+
+RU_WEEKDAYS = {
+    "понедельник": 0, "понедельника": 0, "понедельнику": 0, "пн": 0,
+    "вторник": 1, "вторника": 1, "вторнику": 1, "вт": 1,
+    "среда": 2, "среды": 2, "среде": 2, "среду": 2, "ср": 2,
+    "четверг": 3, "четверга": 3, "четвергу": 3, "чт": 3,
+    "пятница": 4, "пятницы": 4, "пятнице": 4, "пятницу": 4, "пт": 4,
+    "суббота": 5, "субботы": 5, "субботе": 5, "субботу": 5, "сб": 5,
+    "воскресенье": 6, "воскресенья": 6, "воскресенью": 6, "вс": 6,
+}
+
+TOPIC_SUBJECT_ALIASES = [
+    ("математический анализ", r"математическ\w*\s+анализ\w*|мат\.?\s*анализ\w*|матан[ауеом]?|вышмат[ауе]?"),
+    ("алгебра и геометрия", r"алгебр\w*\s+и\s+геометр\w*|алгебр[аеуы]|геометри[июя]|линал[ауе]?|лин\.?\s*алг(?:ебр[аеуы])?|ангем[ауе]?"),
+    ("физические основы информационной безопасности", r"физическ\w*\s+основ\w*(?:\s+информационн\w*\s+безопасн\w*)?|фоиб[ауе]?|физик[аеиу]"),
+    ("безопасность жизнедеятельности", r"безопасн\w*\s+жизнедеятельн\w*|бжд"),
+    ("история россии", r"истори[июя](?:\s+россии)?"),
+    ("основы российской государственности", r"основ\w*\s+российск\w*\s+государственност\w*|орг|государственност[иью]"),
+    ("введение в специальность", r"введени[еюя]\s+в\s+спец\w*|ввс"),
+    ("информационные технологии", r"информационн\w*\s+технолог\w*|информатик[аеиу]|инф[аеу]|ит|it"),
+    ("иностранный язык", r"иностранн\w*(?:\s+язык\w*)?|англ(?:ийск\w*)?|ин\.?\s*яз[ауе]?|иняз[ауе]?|english|немецк\w*"),
+    ("физкультура", r"физкульт\w*|физ[\-]?р[аеуы]|физическ\w*\s+культ\w*"),
+]
+
+
+def _get_hw_topic_target() -> tuple[int, int | None] | None:
+    ht = CONFIG.get("hw_topic")
+    if ht is False:
+        return None
+    if isinstance(ht, dict) and ht.get("chat") is not None:
+        return int(ht["chat"]), ht.get("thread")
+    b = CONFIG.get("bound")
+    if isinstance(b, dict) and b.get("chat") is not None:
+        return int(b["chat"]), b.get("thread")
+    return None
+
+
+def _is_hw_topic_message(message: Message) -> bool:
+    if not message.from_user or message.from_user.is_bot:
+        return False
+    raw = (message.text or message.caption or "").strip()
+    if not raw or raw.startswith("/"):
+        return False
+    target = _get_hw_topic_target()
+    if target is None:
+        return False
+    return origin_of(message) == target
+
+
+def _match_topic_subject(text: str) -> tuple[str, re.Match | None]:
+    subjects = _all_schedule_subjects()
+
+    # 1. Полное совпадение с предметами из актуального расписания
+    for subj in sorted(subjects, key=len, reverse=True):
+        m = re.search(rf"(?<![\wа-яА-ЯёЁ])(?:по\s+)?({re.escape(subj)})(?![\wа-яА-ЯёЁ])", text, re.IGNORECASE)
+        if m:
+            return subj, m
+
+    # 2. Сокращения и разговорные названия предметов
+    for canon_low, pat in TOPIC_SUBJECT_ALIASES:
+        m = re.search(rf"(?<![\wа-яА-ЯёЁ])(?:по\s+)?(?:{pat})(?![\wа-яА-ЯёЁ])", text, re.IGNORECASE)
+        if m:
+            matched = next((s for s in subjects if s.lower() == canon_low), None)
+            if matched:
+                return matched, m
+
+    return "", None
+
+
+def _extract_topic_deadline(text: str, today: date) -> tuple[str, str, str, re.Match | None]:
+    """Ищет дату и необязательное время сдачи в тексте сообщения.
+    Возвращает (deadline_disp, deadline_iso, deadline_time, match_obj)."""
+    # 1. Явная дата: ДД.ММ(.ГГГГ) или ГГГГ-ММ-ДД
+    date_re = re.compile(
+        r"(?P<prep>(?:сдать\s+)?(?:до|к|на|дедлайн)\s+)?"
+        r"(?P<dt>\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}(?:\.\d{2,4})?)"
+        r"(?:\s+(?:в\s+|до\s+)?(?P<tm>(?:[01]?\d|2[0-3]):[0-5]\d))?(?![\d\.])",
+        re.IGNORECASE,
+    )
+    bad_before_re = re.compile(r"(?:№|§|п\.|пп\.|стр\.?|упр\.?|зад\.?|задач\w*|глав\w*|разд\.?|номер\w*)\s*$", re.IGNORECASE)
+
+    for m in date_re.finditer(text):
+        dt_tok = m.group("dt")
+        prep = m.group("prep")
+        prefix = text[max(0, m.start() - 18):m.start()]
+        if not prep and bad_before_re.search(prefix):
+            continue
+        # Без предлога и без года требуем двузначный месяц (18.12, 5.02), чтобы не путать с «№1.2»
+        if not prep and "-" not in dt_tok:
+            parts = dt_tok.split(".")
+            if len(parts) == 2 and len(parts[1]) < 2:
+                continue
+        parsed = parse_date(dt_tok, today)
+        if not parsed:
+            continue
+        tm_raw = m.group("tm") or ""
+        tm_norm = ""
+        if tm_raw:
+            hh, mi = tm_raw.split(":")
+            tm_norm = f"{int(hh):02d}:{mi}"
+        disp = parsed.strftime("%d.%m.%Y") if (len(dt_tok) >= 8 and "." in dt_tok) else parsed.strftime("%d.%m")
+        if tm_norm:
+            disp = f"{disp} {tm_norm}"
+        return disp, parsed.isoformat(), tm_norm, m
+
+    # 2. Относительные слова: сегодня / завтра / послезавтра
+    rel_re = re.compile(
+        r"(?<![\wа-яА-ЯёЁ])(?:(?:сдать\s+)?(?:до|к|на)\s+)?"
+        r"(?P<word>сегодня|завтра|послезавтра)"
+        r"(?:\s+(?:в\s+|до\s+)?(?P<tm>(?:[01]?\d|2[0-3]):[0-5]\d))?(?![\wа-яА-ЯёЁ])",
+        re.IGNORECASE,
+    )
+    m_rel = rel_re.search(text)
+    if m_rel:
+        parsed = parse_date(m_rel.group("word"), today)
+        if parsed:
+            tm_raw = m_rel.group("tm") or ""
+            tm_norm = ""
+            if tm_raw:
+                hh, mi = tm_raw.split(":")
+                tm_norm = f"{int(hh):02d}:{mi}"
+            disp = f"{parsed:%d.%m} {tm_norm}".strip()
+            return disp, parsed.isoformat(), tm_norm, m_rel
+
+    # 3. День недели с предлогом: на понедельник / к пятнице / до ср
+    wd_pat = "|".join(sorted(RU_WEEKDAYS.keys(), key=len, reverse=True))
+    wd_re = re.compile(
+        rf"(?<![\wа-яА-ЯёЁ])(?:сдать\s+)?(?:до|к|на)\s+(?P<wd>{wd_pat})"
+        r"(?:\s+(?:в\s+|до\s+)?(?P<tm>(?:[01]?\d|2[0-3]):[0-5]\d))?(?![\wа-яА-ЯёЁ])",
+        re.IGNORECASE,
+    )
+    m_wd = wd_re.search(text)
+    if m_wd:
+        target_wd = RU_WEEKDAYS[m_wd.group("wd").lower()]
+        delta = (target_wd - today.weekday()) % 7
+        if delta == 0:
+            delta = 7
+        parsed = today + timedelta(days=delta)
+        tm_raw = m_wd.group("tm") or ""
+        tm_norm = ""
+        if tm_raw:
+            hh, mi = tm_raw.split(":")
+            tm_norm = f"{int(hh):02d}:{mi}"
+        disp = f"{parsed:%d.%m} {tm_norm}".strip()
+        return disp, parsed.isoformat(), tm_norm, m_wd
+
+    return "скоро", "", "", None
+
+
+def parse_topic_hw_message(raw_text: str, today: date) -> dict | None:
+    """Разбирает сообщение из топика с ключевым словом «дз» в структуру ДЗ."""
+    stripped = (raw_text or "").strip()
+    if not stripped or not HW_KEYWORD_RE.search(stripped):
+        return None
+
+    lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+    starts_with_kw = bool(HW_LEADING_KW_RE.match(stripped))
+
+    # Игнорируем короткие вопросы и просьбы вроде «какое дз?» или «скиньте дз по матану»
+    if len(lines) == 1 and stripped.endswith("?"):
+        return None
+    if not starts_with_kw and HW_QUESTION_START_RE.match(stripped):
+        return None
+
+    # Формат через вертикальную черту: «дз 18.12 Матан | Решить задачи»
+    if starts_with_kw and "|" in stripped:
+        after_kw = HW_LEADING_KW_RE.sub("", stripped, count=1).strip()
+        left, right = [x.strip() for x in after_kw.split("|", 1)]
+        if right:
+            d_disp, d_iso, d_time, d_match = _extract_topic_deadline(left, today)
+            if not d_iso:
+                d_disp2, d_iso2, d_time2, _ = _extract_topic_deadline(right, today)
+                if d_iso2:
+                    d_disp, d_iso, d_time = d_disp2, d_iso2, d_time2
+            subj, _ = _match_topic_subject(left)
+            if not subj:
+                left_clean = (left[:d_match.start()] + left[d_match.end():]).strip(" :,-—–") if d_match else left
+                left_clean = re.sub(r"^по\s+", "", left_clean, flags=re.IGNORECASE).strip()
+                subj = left_clean[:120] if left_clean else "Общее"
+            if len(right) < 3:
+                return None
+            return {
+                "subject": subj[:120],
+                "deadline": d_disp,
+                "deadline_iso": d_iso,
+                "deadline_time": d_time,
+                "text": right[:1000],
+            }
+
+    # Свободный естественный формат
+    body = HW_LEADING_KW_RE.sub("", stripped, count=1).strip() if starts_with_kw else stripped
+    if not body:
+        return None
+
+    d_disp, d_iso, d_time, d_match = _extract_topic_deadline(body, today)
+    subj, s_match = _match_topic_subject(body)
+
+    clean_text = body
+    if starts_with_kw:
+        # Убираем избыточную шапку (предмет и дату в самом начале перед двоеточием/тире/переносом)
+        prefix_spans = []
+        if s_match and s_match.start() <= 25:
+            prefix_spans.append((s_match.start(), s_match.end()))
+        if d_match and d_match.start() <= 45:
+            prefix_spans.append((d_match.start(), d_match.end()))
+
+        if prefix_spans:
+            prefix_spans.sort()
+            first_start = prefix_spans[0][0]
+            last_end = max(e for _, e in prefix_spans)
+            # Проверяем, что между началом и концом шапки только пробелы/разделители/повторные совпадения
+            if first_start == 0:
+                between_ok = True
+                if len(prefix_spans) == 2:
+                    gap = body[prefix_spans[0][1]:prefix_spans[1][0]].strip(" :,-—–\n")
+                    if gap:
+                        between_ok = False
+                if between_ok:
+                    tail = body[last_end:].lstrip(" :,-—–\n\t")
+                    if len(tail) >= 3:
+                        clean_text = tail
+
+    clean_text = re.sub(r"\n{3,}", "\n\n", clean_text).strip()
+    if len(clean_text) < 3:
+        return None
+
+    return {
+        "subject": (subj or "Общее")[:120],
+        "deadline": d_disp,
+        "deadline_iso": d_iso,
+        "deadline_time": d_time,
+        "text": clean_text[:1000],
+    }
+
+
+def _topic_hw_reply_text(item: dict, updated: bool = False) -> str:
+    head = f"✏️ <b>ДЗ #{item['num']} обновлено из топика</b>" if updated else f"✅ <b>ДЗ #{item['num']} добавлено из топика</b>"
+    preview = item["text"]
+    if len(preview) > 260:
+        preview = preview[:257] + "..."
+    return (
+        f"{head}\n"
+        f"📚 <b>Предмет:</b> {html.escape(item['subject'])}\n"
+        f"⏰ <b>Сдать до:</b> {html.escape(item['deadline'])}\n"
+        f"📝 {html.escape(preview)}"
+    )
+
+
+def _topic_hw_reply_kb(hid: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🗑 Отменить", callback_data=f"hwdel:{hid}")
+    ]])
+
+
+@dp.message(F.text | F.caption, _is_hw_topic_message)
+async def on_topic_hw_message(message: Message):
+    """Автоматически подтягивает ДЗ из привязанного топика по ключевому слову «дз»."""
+    raw = (message.text or message.caption or "").strip()
+    parsed = parse_topic_hw_message(raw, datetime.now(TZ).date())
+    if not parsed:
+        return
+
+    msg_key = f"{message.chat.id}:{message.message_id}"
+    if any(x.get("tg_msg_key") == msg_key for x in HOMEWORK.get("items", [])):
+        return
+
+    text_val = parsed["text"]
+    if message.photo and "фото в чате" not in text_val.lower():
+        text_val = f"{text_val}\n(📎 фото в чате)"[:1000]
+    elif message.document and message.document.file_name:
+        fname = message.document.file_name[:80]
+        if fname.lower() not in text_val.lower():
+            text_val = f"{text_val}\n(📎 файл: {fname})"[:1000]
+
+    u = message.from_user
+    uname = f"{u.full_name} (@{u.username})" if u and u.username else (u.full_name if u else "Топик")
+
+    hid = HOMEWORK["next_id"]
+    HOMEWORK["next_id"] += 1
+    item = {
+        "id": f"hw_{hid}",
+        "num": hid,
+        "deadline": parsed["deadline"],
+        "deadline_iso": parsed["deadline_iso"],
+        "deadline_time": parsed["deadline_time"],
+        "subject": parsed["subject"],
+        "text": text_val,
+        "source": "topic",
+        "tg_msg_key": msg_key,
+        "author_id": u.id if u else None,
+        "author_name": uname,
+    }
+    HOMEWORK["items"].append(item)
+    save_hw()
+    record_hw_log("add", u.id if u else None, f"{uname} (топик)", item["subject"], item["deadline"], item["text"])
+
+    try:
+        sent = await retry(lambda: message.reply(
+            _topic_hw_reply_text(item, updated=False),
+            reply_markup=_topic_hw_reply_kb(hid),
+            parse_mode=ParseMode.HTML,
+        ))
+        if sent:
+            item["reply_msg_id"] = sent.message_id
+            jsave("homework.json", HOMEWORK)
+    except Exception:
+        logging.exception("Не удалось отправить подтверждение авто-ДЗ из топика")
+
+
+@dp.edited_message(F.text | F.caption, _is_hw_topic_message)
+async def on_topic_hw_edited(message: Message):
+    """Если автор отредактировал сообщение с ДЗ в топике — обновляем запись автоматически."""
+    msg_key = f"{message.chat.id}:{message.message_id}"
+    existing = next((x for x in HOMEWORK.get("items", []) if x.get("tg_msg_key") == msg_key), None)
+    if not existing:
+        return
+
+    raw = (message.text or message.caption or "").strip()
+    parsed = parse_topic_hw_message(raw, datetime.now(TZ).date())
+    if not parsed:
+        return
+
+    text_val = parsed["text"]
+    if message.photo and "фото в чате" not in text_val.lower():
+        text_val = f"{text_val}\n(📎 фото в чате)"[:1000]
+    elif message.document and message.document.file_name:
+        fname = message.document.file_name[:80]
+        if fname.lower() not in text_val.lower():
+            text_val = f"{text_val}\n(📎 файл: {fname})"[:1000]
+
+    old_subj = existing.get("subject", "")
+    old_dead = existing.get("deadline", "")
+    old_txt = existing.get("text", "")
+
+    existing["subject"] = parsed["subject"]
+    existing["deadline"] = parsed["deadline"]
+    existing["deadline_iso"] = parsed["deadline_iso"]
+    existing["deadline_time"] = parsed["deadline_time"]
+    existing["text"] = text_val
+    save_hw()
+
+    u = message.from_user
+    uname = f"{u.full_name} (@{u.username})" if u and u.username else (u.full_name if u else "Топик")
+    record_hw_log(
+        "edit", u.id if u else None, f"{uname} (топик)",
+        existing["subject"], existing["deadline"], existing["text"],
+        old_subj, old_dead, old_txt,
+    )
+
+    reply_id = existing.get("reply_msg_id")
+    if reply_id:
+        try:
+            await retry(lambda: message.bot.edit_message_text(
+                chat_id=message.chat.id,
+                message_id=reply_id,
+                text=_topic_hw_reply_text(existing, updated=True),
+                reply_markup=_topic_hw_reply_kb(existing["num"]),
+                parse_mode=ParseMode.HTML,
+            ))
+        except TelegramBadRequest:
+            pass
+
+
+@dp.callback_query(F.data.startswith("hwdel:"))
+async def on_topic_hw_delete_cb(call: CallbackQuery):
+    """Кнопка отмены авто-добавленного ДЗ из топика (доступна автору и админам)."""
+    try:
+        hid = int(call.data.split(":", 1)[1])
+    except ValueError:
+        await safe_answer(call)
+        return
+
+    target = next((x for x in HOMEWORK.get("items", []) if x.get("num") == hid), None)
+    if not target:
+        try:
+            await call.message.edit_text("🗑 Это ДЗ уже удалено.")
+        except TelegramBadRequest:
+            pass
+        await safe_answer(call, "Уже удалено")
+        return
+
+    uid = call.from_user.id
+    is_adm = await is_admin(call.bot, call.message.chat, uid)
+    is_author = target.get("author_id") == uid
+    if not (is_adm or is_author):
+        await safe_answer(call, "Удалить может только автор сообщения или админ", alert=True)
+        return
+
+    HOMEWORK["items"] = [x for x in HOMEWORK["items"] if x.get("num") != hid]
+    save_hw()
+    u = call.from_user
+    uname = f"{u.full_name} (@{u.username})" if u and u.username else (u.full_name if u else "Telegram")
+    record_hw_log("delete", uid, uname, target.get("subject", ""), target.get("deadline", ""), target.get("text", ""))
+    try:
+        await call.message.edit_text(f"🗑 Авто-ДЗ #{hid} отменено.")
+    except TelegramBadRequest:
+        pass
+    await safe_answer(call, "ДЗ отменено")
 
 
 async def moodle_tick():
