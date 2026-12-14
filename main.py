@@ -185,6 +185,9 @@ def _is_file_referenced(stored_name: str) -> bool:
     for lec in LECTURES.get("items", []):
         if any(f.get("stored") == stored_name for f in _item_files(lec)):
             return True
+    for hw in HOMEWORK.get("items", []):
+        if any(f.get("stored") == stored_name for f in hw.get("files", [])):
+            return True
     return False
 
 
@@ -290,6 +293,8 @@ def _sanitize_payload_for_github(payload: dict) -> dict:
         hw.pop("author_name", None)
         hw.pop("tg_msg_key", None)
         hw.pop("reply_msg_id", None)
+        for f in hw.get("files", []):
+            f.pop("tg_file_id", None)
 
     return safe
 
@@ -713,6 +718,27 @@ async def api_post_moodle(request: web.Request):
     return web.json_response({"error": "Неизвестное действие"}, status=400)
 
 
+def _sanitize_hw_files(raw_files) -> list[dict]:
+    files = []
+    if not isinstance(raw_files, list):
+        return files
+    for f in raw_files[:15]:
+        if not isinstance(f, dict):
+            continue
+        stored = os.path.basename(str(f.get("stored", "")).strip())
+        if not stored:
+            continue
+        entry = {
+            "name": str(f.get("name", stored)).strip()[:120] or stored,
+            "stored": stored,
+            "size": int(f.get("size", 0) or 0),
+        }
+        if f.get("tg_file_id"):
+            entry["tg_file_id"] = str(f["tg_file_id"])
+        files.append(entry)
+    return files
+
+
 async def api_post_hw(request: web.Request):
     """Одиночное ДЗ — участникам группы; пакетный лист ДЗ (batch_add) и очистка логов — только админам."""
     _, uid, uname, is_adm, err = await auth_member(request)
@@ -731,8 +757,11 @@ async def api_post_hw(request: web.Request):
         if deadline_time and deadline_iso and deadline_time not in deadline_disp:
             deadline_disp = f"{deadline_disp} {deadline_time}"
         text = str(body.get("text", "")).strip()[:1000]
-        if not subject or not text:
-            return web.json_response({"error": "Заполни предмет и текст"}, status=400)
+        files = _sanitize_hw_files(body.get("files"))
+        if not subject or (not text and not files):
+            return web.json_response({"error": "Заполни предмет и текст (или прикрепи файл)"}, status=400)
+        if not text and files:
+            text = "Задание во вложении"
         hid = HOMEWORK["next_id"]
         HOMEWORK["next_id"] += 1
         HOMEWORK["items"].append({
@@ -743,6 +772,7 @@ async def api_post_hw(request: web.Request):
             "deadline_time": deadline_time,
             "subject": subject,
             "text": text,
+            "files": files,
         })
         save_hw()
         record_hw_log("add", uid, uname, subject, deadline_disp, text)
@@ -784,8 +814,13 @@ async def api_post_hw(request: web.Request):
         if deadline_time and not TIME_RE.match(deadline_time):
             deadline_time = ""
         text = str(body.get("text", "")).strip()[:1000]
-        if not subject or not text:
+        has_files_field = "files" in body
+        new_files = _sanitize_hw_files(body.get("files")) if has_files_field else None
+        if not subject or (not text and not (new_files or [])):
             return web.json_response({"error": "Заполни предмет и текст"}, status=400)
+        if not text and new_files:
+            text = "Задание во вложении"
+        removed_files: list[str] = []
         for item in HOMEWORK["items"]:
             if item.get("id") == item_id:
                 old_subj = item.get("subject", "")
@@ -803,19 +838,29 @@ async def api_post_hw(request: web.Request):
                 item["deadline_iso"] = new_iso
                 item["deadline_time"] = deadline_time
                 item["text"] = text
+                if has_files_field:
+                    old_stored = {f.get("stored") for f in item.get("files", [])}
+                    new_stored = {f.get("stored") for f in new_files}
+                    removed_files = [s for s in (old_stored - new_stored) if s]
+                    item["files"] = new_files
                 record_hw_log(
                     "edit", uid, uname, subject, new_dead, text,
                     old_subject=old_subj, old_deadline=old_dead, old_text=old_txt,
                 )
                 break
         save_hw()
+        if removed_files:
+            _cleanup_unused_files(removed_files)
 
     elif action == "delete":
         item_id = str(body.get("id", ""))
         target = next((x for x in HOMEWORK["items"] if x.get("id") == item_id), None)
         if target:
+            removed_files = [f.get("stored", "") for f in target.get("files", [])]
             HOMEWORK["items"] = [x for x in HOMEWORK["items"] if x.get("id") != item_id]
             save_hw()
+            if removed_files:
+                _cleanup_unused_files(removed_files)
             record_hw_log(
                 "delete", uid, uname,
                 target.get("subject", ""),
@@ -868,7 +913,7 @@ async def api_upload_file(request: web.Request):
         return err
 
     scope = request.query.get("scope", "exam")
-    if scope not in ("lecture", "material") and not is_adm:
+    if scope not in ("lecture", "material", "hw") and not is_adm:
         return web.json_response({"error": "Только админы могут загружать файлы к зачётам"}, status=403)
 
     reader = await request.multipart()
@@ -925,6 +970,12 @@ async def api_serve_file(request: web.Request):
             if not tg_fid:
                 for ex in EXAMS.get("items", []):
                     for f in ex.get("files", []):
+                        if f.get("stored") == stored_name and f.get("tg_file_id"):
+                            tg_fid = f["tg_file_id"]
+                            break
+            if not tg_fid:
+                for hw in HOMEWORK.get("items", []):
+                    for f in hw.get("files", []):
                         if f.get("stored") == stored_name and f.get("tg_file_id"):
                             tg_fid = f["tg_file_id"]
                             break
@@ -2401,8 +2452,11 @@ async def cmd_delhw(message: Message, command: CommandObject):
     if not target:
         await retry(lambda: message.answer(f"ДЗ #{hid} не найдено."))
         return
+    removed_files = [f.get("stored", "") for f in target.get("files", [])]
     HOMEWORK["items"] = [x for x in HOMEWORK["items"] if x.get("num") != hid]
     save_hw()
+    if removed_files:
+        _cleanup_unused_files(removed_files)
     u = message.from_user
     uname = f"{u.full_name} (@{u.username})" if u and u.username else (u.full_name if u else "Telegram")
     record_hw_log("delete", u.id if u else None, uname, target.get("subject", ""), target.get("deadline", ""), target.get("text", ""))
@@ -3436,7 +3490,7 @@ def _extract_topic_deadline(text: str, today: date) -> tuple[str, str, str, re.M
     return "скоро", "", "", None
 
 
-def parse_topic_hw_message(raw_text: str, today: date) -> dict | None:
+def parse_topic_hw_message(raw_text: str, today: date, has_media: bool = False) -> dict | None:
     """Разбирает сообщение из топика с ключевым словом «дз» в структуру ДЗ."""
     stripped = (raw_text or "").strip()
     if not stripped or not HW_KEYWORD_RE.search(stripped):
@@ -3455,9 +3509,9 @@ def parse_topic_hw_message(raw_text: str, today: date) -> dict | None:
     if starts_with_kw and "|" in stripped:
         after_kw = HW_LEADING_KW_RE.sub("", stripped, count=1).strip()
         left, right = [x.strip() for x in after_kw.split("|", 1)]
-        if right:
+        if right or has_media:
             d_disp, d_iso, d_time, d_match = _extract_topic_deadline(left, today)
-            if not d_iso:
+            if not d_iso and right:
                 d_disp2, d_iso2, d_time2, _ = _extract_topic_deadline(right, today)
                 if d_iso2:
                     d_disp, d_iso, d_time = d_disp2, d_iso2, d_time2
@@ -3466,19 +3520,28 @@ def parse_topic_hw_message(raw_text: str, today: date) -> dict | None:
                 left_clean = (left[:d_match.start()] + left[d_match.end():]).strip(" :,-—–") if d_match else left
                 left_clean = re.sub(r"^по\s+", "", left_clean, flags=re.IGNORECASE).strip()
                 subj = left_clean[:120] if left_clean else "Общее"
-            if len(right) < 3:
+            final_right = right if len(right) >= 3 else ("Задание во вложении" if has_media else "")
+            if not final_right:
                 return None
             return {
                 "subject": subj[:120],
                 "deadline": d_disp,
                 "deadline_iso": d_iso,
                 "deadline_time": d_time,
-                "text": right[:1000],
+                "text": final_right[:1000],
             }
 
     # Свободный естественный формат
     body = HW_LEADING_KW_RE.sub("", stripped, count=1).strip() if starts_with_kw else stripped
     if not body:
+        if has_media:
+            return {
+                "subject": "Общее",
+                "deadline": "скоро",
+                "deadline_iso": "",
+                "deadline_time": "",
+                "text": "Задание во вложении",
+            }
         return None
 
     d_disp, d_iso, d_time, d_match = _extract_topic_deadline(body, today)
@@ -3497,7 +3560,6 @@ def parse_topic_hw_message(raw_text: str, today: date) -> dict | None:
             prefix_spans.sort()
             first_start = prefix_spans[0][0]
             last_end = max(e for _, e in prefix_spans)
-            # Проверяем, что между началом и концом шапки только пробелы/разделители/повторные совпадения
             if first_start == 0:
                 between_ok = True
                 if len(prefix_spans) == 2:
@@ -3508,10 +3570,15 @@ def parse_topic_hw_message(raw_text: str, today: date) -> dict | None:
                     tail = body[last_end:].lstrip(" :,-—–\n\t")
                     if len(tail) >= 3:
                         clean_text = tail
+                    elif has_media and not tail:
+                        clean_text = "Задание во вложении"
 
     clean_text = re.sub(r"\n{3,}", "\n\n", clean_text).strip()
     if len(clean_text) < 3:
-        return None
+        if has_media:
+            clean_text = "Задание во вложении"
+        else:
+            return None
 
     return {
         "subject": (subj or "Общее")[:120],
@@ -3522,16 +3589,93 @@ def parse_topic_hw_message(raw_text: str, today: date) -> dict | None:
     }
 
 
+_HW_MEDIA_GROUPS: dict[str, dict] = {}
+_PENDING_MG_MESSAGES: dict[str, list[tuple[float, Message]]] = {}
+
+
+def _prune_media_group_cache() -> None:
+    now_ts = time.time()
+    for mg_id in list(_HW_MEDIA_GROUPS.keys()):
+        if now_ts - _HW_MEDIA_GROUPS[mg_id].get("ts", 0) > 120:
+            _HW_MEDIA_GROUPS.pop(mg_id, None)
+    for mg_id in list(_PENDING_MG_MESSAGES.keys()):
+        items = [(ts, m) for ts, m in _PENDING_MG_MESSAGES[mg_id] if now_ts - ts <= 90]
+        if items:
+            _PENDING_MG_MESSAGES[mg_id] = items
+        else:
+            _PENDING_MG_MESSAGES.pop(mg_id, None)
+
+
+async def _download_hw_media(message: Message) -> dict | None:
+    """Скачивает фото или документ из сообщения Telegram в UPLOADS_DIR и возвращает метаданные файла."""
+    orig_name = ""
+    src_file_id = ""
+    file_size = 0
+
+    if message.photo:
+        ph = message.photo[-1]
+        src_file_id = ph.file_id
+        file_size = int(ph.file_size or 0)
+        orig_name = f"photo_{message.message_id}.jpg"
+    elif message.document:
+        doc = message.document
+        if doc.file_size and doc.file_size > MAX_UPLOAD_BYTES:
+            return None
+        src_file_id = doc.file_id
+        file_size = int(doc.file_size or 0)
+        orig_name = os.path.basename(doc.file_name or f"file_{message.message_id}").strip() or f"file_{message.message_id}"
+    else:
+        return None
+
+    _, ext = os.path.splitext(orig_name)
+    safe_ext = re.sub(r"[^a-zA-Z0-9.]", "", ext).lower()[:10]
+    if not safe_ext and message.photo:
+        safe_ext = ".jpg"
+    stored_name = f"hw_{int(time.time())}_{uuid.uuid4().hex[:8]}{safe_ext}"
+    dest_path = os.path.join(UPLOADS_DIR, stored_name)
+
+    try:
+        await message.bot.download(src_file_id, destination=dest_path)
+        if os.path.isfile(dest_path):
+            actual_size = os.path.getsize(dest_path)
+            if actual_size > MAX_UPLOAD_BYTES:
+                os.remove(dest_path)
+                return None
+            file_size = actual_size
+    except Exception:
+        logging.exception("Не удалось скачать вложение из топика ДЗ (%s)", orig_name)
+        if os.path.exists(dest_path):
+            try:
+                os.remove(dest_path)
+            except OSError:
+                pass
+        return None
+
+    # Дублируем в резервный канал (если задан), иначе сохраняем исходный Telegram file_id для автовосстановления
+    tg_fid = await _backup_file_to_telegram(dest_path, orig_name[:120], stored_name)
+    if not tg_fid and src_file_id:
+        tg_fid = src_file_id
+        FILES_INDEX[stored_name] = tg_fid
+        save_files_index()
+
+    meta = {"name": orig_name[:120], "stored": stored_name, "size": file_size}
+    if tg_fid:
+        meta["tg_file_id"] = tg_fid
+    return meta
+
+
 def _topic_hw_reply_text(item: dict, updated: bool = False) -> str:
     head = f"✏️ <b>ДЗ #{item['num']} обновлено из топика</b>" if updated else f"✅ <b>ДЗ #{item['num']} добавлено из топика</b>"
     preview = item["text"]
     if len(preview) > 260:
         preview = preview[:257] + "..."
+    files_cnt = len(item.get("files", []))
+    files_line = f"\n📎 <b>Вложений загружено:</b> {files_cnt}" if files_cnt else ""
     return (
         f"{head}\n"
         f"📚 <b>Предмет:</b> {html.escape(item['subject'])}\n"
         f"⏰ <b>Сдать до:</b> {html.escape(item['deadline'])}\n"
-        f"📝 {html.escape(preview)}"
+        f"📝 {html.escape(preview)}{files_line}"
     )
 
 
@@ -3541,11 +3685,65 @@ def _topic_hw_reply_kb(hid: int) -> InlineKeyboardMarkup:
     ]])
 
 
+def _is_hw_topic_album_part(message: Message) -> bool:
+    """Ловит остальные фото/файлы из Telegram-альбома (без подписи) в топике ДЗ."""
+    if not message.from_user or message.from_user.is_bot:
+        return False
+    if not message.media_group_id or (message.text or message.caption):
+        return False
+    if not (message.photo or message.document):
+        return False
+    target = _get_hw_topic_target()
+    if target is None:
+        return False
+    return origin_of(message) == target
+
+
+@dp.message(F.photo | F.document, _is_hw_topic_album_part)
+async def on_topic_hw_album_part(message: Message):
+    """Прикрепляет дополнительные фото/файлы из одного альбома к уже созданному авто-ДЗ."""
+    _prune_media_group_cache()
+    mg_id = str(message.media_group_id)
+    linked = _HW_MEDIA_GROUPS.get(mg_id)
+    if not linked:
+        _PENDING_MG_MESSAGES.setdefault(mg_id, []).append((time.time(), message))
+        return
+
+    hw_item = next((x for x in HOMEWORK.get("items", []) if x.get("id") == linked["hw_id"]), None)
+    if not hw_item:
+        return
+
+    media = await _download_hw_media(message)
+    if not media:
+        return
+
+    files = hw_item.setdefault("files", [])
+    if len(files) >= 15:
+        return
+    files.append(media)
+    save_hw()
+
+    reply_id = hw_item.get("reply_msg_id")
+    if reply_id:
+        try:
+            await retry(lambda: message.bot.edit_message_text(
+                chat_id=message.chat.id,
+                message_id=reply_id,
+                text=_topic_hw_reply_text(hw_item, updated=False),
+                reply_markup=_topic_hw_reply_kb(hw_item["num"]),
+                parse_mode=ParseMode.HTML,
+            ))
+        except TelegramBadRequest:
+            pass
+
+
 @dp.message(F.text | F.caption, _is_hw_topic_message)
 async def on_topic_hw_message(message: Message):
-    """Автоматически подтягивает ДЗ из привязанного топика по ключевому слову «дз»."""
+    """Автоматически подтягивает ДЗ (вместе с фото и файлами) из привязанного топика по слову «дз»."""
+    _prune_media_group_cache()
     raw = (message.text or message.caption or "").strip()
-    parsed = parse_topic_hw_message(raw, datetime.now(TZ).date())
+    has_media = bool(message.photo or message.document)
+    parsed = parse_topic_hw_message(raw, datetime.now(TZ).date(), has_media=has_media)
     if not parsed:
         return
 
@@ -3553,13 +3751,20 @@ async def on_topic_hw_message(message: Message):
     if any(x.get("tg_msg_key") == msg_key for x in HOMEWORK.get("items", [])):
         return
 
-    text_val = parsed["text"]
-    if message.photo and "фото в чате" not in text_val.lower():
-        text_val = f"{text_val}\n(📎 фото в чате)"[:1000]
-    elif message.document and message.document.file_name:
-        fname = message.document.file_name[:80]
-        if fname.lower() not in text_val.lower():
-            text_val = f"{text_val}\n(📎 файл: {fname})"[:1000]
+    attached_files: list[dict] = []
+    if has_media:
+        media = await _download_hw_media(message)
+        if media:
+            attached_files.append(media)
+
+    mg_id = str(message.media_group_id) if message.media_group_id else ""
+    if mg_id and mg_id in _PENDING_MG_MESSAGES:
+        for _, pending_msg in _PENDING_MG_MESSAGES.pop(mg_id, []):
+            if len(attached_files) >= 15:
+                break
+            extra = await _download_hw_media(pending_msg)
+            if extra:
+                attached_files.append(extra)
 
     u = message.from_user
     uname = f"{u.full_name} (@{u.username})" if u and u.username else (u.full_name if u else "Топик")
@@ -3573,13 +3778,16 @@ async def on_topic_hw_message(message: Message):
         "deadline_iso": parsed["deadline_iso"],
         "deadline_time": parsed["deadline_time"],
         "subject": parsed["subject"],
-        "text": text_val,
+        "text": parsed["text"],
+        "files": attached_files,
         "source": "topic",
         "tg_msg_key": msg_key,
         "author_id": u.id if u else None,
         "author_name": uname,
     }
     HOMEWORK["items"].append(item)
+    if mg_id:
+        _HW_MEDIA_GROUPS[mg_id] = {"hw_id": item["id"], "ts": time.time()}
     save_hw()
     record_hw_log("add", u.id if u else None, f"{uname} (топик)", item["subject"], item["deadline"], item["text"])
 
@@ -3605,17 +3813,10 @@ async def on_topic_hw_edited(message: Message):
         return
 
     raw = (message.text or message.caption or "").strip()
-    parsed = parse_topic_hw_message(raw, datetime.now(TZ).date())
+    has_media = bool(message.photo or message.document or existing.get("files"))
+    parsed = parse_topic_hw_message(raw, datetime.now(TZ).date(), has_media=has_media)
     if not parsed:
         return
-
-    text_val = parsed["text"]
-    if message.photo and "фото в чате" not in text_val.lower():
-        text_val = f"{text_val}\n(📎 фото в чате)"[:1000]
-    elif message.document and message.document.file_name:
-        fname = message.document.file_name[:80]
-        if fname.lower() not in text_val.lower():
-            text_val = f"{text_val}\n(📎 файл: {fname})"[:1000]
 
     old_subj = existing.get("subject", "")
     old_dead = existing.get("deadline", "")
@@ -3625,7 +3826,7 @@ async def on_topic_hw_edited(message: Message):
     existing["deadline"] = parsed["deadline"]
     existing["deadline_iso"] = parsed["deadline_iso"]
     existing["deadline_time"] = parsed["deadline_time"]
-    existing["text"] = text_val
+    existing["text"] = parsed["text"]
     save_hw()
 
     u = message.from_user
@@ -3675,8 +3876,11 @@ async def on_topic_hw_delete_cb(call: CallbackQuery):
         await safe_answer(call, "Удалить может только автор сообщения или админ", alert=True)
         return
 
+    removed_files = [f.get("stored", "") for f in target.get("files", [])]
     HOMEWORK["items"] = [x for x in HOMEWORK["items"] if x.get("num") != hid]
     save_hw()
+    if removed_files:
+        _cleanup_unused_files(removed_files)
     u = call.from_user
     uname = f"{u.full_name} (@{u.username})" if u and u.username else (u.full_name if u else "Telegram")
     record_hw_log("delete", uid, uname, target.get("subject", ""), target.get("deadline", ""), target.get("text", ""))
