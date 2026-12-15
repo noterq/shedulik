@@ -1157,6 +1157,87 @@ async def api_serve_file(request: web.Request):
     )
 
 
+DEFAULT_SESSION_EXAMS = [
+    {
+        "subject": "Физические основы информационной безопасности",
+        "type": "Экзамен",
+        "date": "2027-01-13",
+        "time": "",
+        "room": "0317",
+        "teacher": "Константинов О.Г., к.ф.-м.н.",
+        "is_session": True,
+        "note": "",
+        "topics": [],
+    },
+    {
+        "subject": "Информационные технологии",
+        "type": "Экзамен",
+        "date": "2027-01-18",
+        "time": "",
+        "room": "403/8",
+        "teacher": "Голосов А.М.",
+        "is_session": True,
+        "note": "",
+        "topics": [],
+    },
+    {
+        "subject": "Математический анализ",
+        "type": "Экзамен",
+        "date": "2027-01-22",
+        "time": "",
+        "room": "0406",
+        "teacher": "Кислова И.И., к.т.н., доц.",
+        "is_session": True,
+        "note": "",
+        "topics": [],
+    },
+    {
+        "subject": "Введение в специальность",
+        "type": "Экзамен",
+        "date": "2027-01-27",
+        "time": "",
+        "room": "0201-02-07",
+        "teacher": "Щербинина И.А., к.п.н., доц.",
+        "is_session": True,
+        "note": "",
+        "topics": [],
+    },
+]
+
+
+def ensure_session_exams_seeded() -> None:
+    """Однократно добавляет официальное расписание зимней сессии 20ибф.11 (11.01–30.01.2027)."""
+    if CONFIG.get("session_2027_seeded"):
+        return
+    existing_keys = {(x.get("subject", ""), x.get("date", "")) for x in EXAMS.get("items", [])}
+    added = False
+    for row in DEFAULT_SESSION_EXAMS:
+        if (row["subject"], row["date"]) in existing_keys:
+            continue
+        eid = EXAMS.get("next_id", 1)
+        EXAMS["next_id"] = eid + 1
+        EXAMS.setdefault("items", []).append({
+            "id": f"ex_{eid}",
+            "num": eid,
+            "subject": row["subject"],
+            "type": row["type"],
+            "date": row["date"],
+            "time": row["time"],
+            "room": row["room"],
+            "teacher": row["teacher"],
+            "is_session": True,
+            "note": row["note"],
+            "notes": [],
+            "topics": list(row["topics"]),
+            "files": [],
+        })
+        added = True
+    CONFIG["session_2027_seeded"] = True
+    jsave("config.json", CONFIG)
+    if added:
+        jsave("exams.json", EXAMS)
+
+
 async def api_post_exams(request: web.Request):
     """Зачёты: создание/правка/удаление — только админы; заметки к зачёту — участники группы."""
     body = await request.json()
@@ -1205,7 +1286,12 @@ async def api_post_exams(request: web.Request):
         subject = str(body.get("subject", "")).strip()[:120]
         ex_type = str(body.get("type", "Зачёт")).strip()[:50]
         ex_date = str(body.get("date", "")).strip()[:20]
+        ex_time = str(body.get("time", "")).strip()[:5]
+        if ex_time and not TIME_RE.match(ex_time):
+            ex_time = ""
         room = str(body.get("room", "")).strip()[:40]
+        teacher = str(body.get("teacher", "")).strip()[:120]
+        is_session = bool(body.get("is_session", False))
         note = str(body.get("note", "")).strip()[:1000]
         topics = [str(t).strip()[:300] for t in body.get("topics", []) if str(t).strip()]
         raw_files = body.get("files", [])
@@ -1233,7 +1319,10 @@ async def api_post_exams(request: web.Request):
                 "subject": subject,
                 "type": ex_type,
                 "date": ex_date,
+                "time": ex_time,
                 "room": room,
+                "teacher": teacher,
+                "is_session": is_session,
                 "note": note,
                 "notes": [],
                 "topics": topics,
@@ -1247,7 +1336,10 @@ async def api_post_exams(request: web.Request):
                         "subject": subject,
                         "type": ex_type,
                         "date": ex_date,
+                        "time": ex_time,
                         "room": room,
+                        "teacher": teacher,
+                        "is_session": is_session,
                         "note": note,
                         "topics": topics,
                         "files": files,
@@ -4724,6 +4816,7 @@ async def scheduler_loop(bot: Bot):
 async def main():
     global BOT_INSTANCE
     logging.basicConfig(level=logging.INFO)
+    ensure_session_exams_seeded()
     await sync_to_github()
 
     bot = Bot(TOKEN, session=AiohttpSession(timeout=60))
