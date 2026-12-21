@@ -538,8 +538,11 @@ def save_schedule_file() -> None:
     trigger_sync()
 
 
-def read_schedule_file() -> dict:
-    raw = jload("schedule.json", None)
+def read_schedule_file(*, import_json=False) -> dict:
+    source = Documents(DATA_DIR, APP_DIR) if import_json else documents
+    raw = source.load("schedule.json", None)
+    if import_json and not isinstance(raw, dict):
+        raise ValueError("Файл отсутствует или пуст")
     if raw is None:
         jsave("schedule.json", DEFAULT_SCHEDULE)
         return copy.deepcopy(DEFAULT_SCHEDULE)
@@ -3614,14 +3617,16 @@ async def cmd_reload(message: Message):
     if not await require_admin(message):
         return
     try:
-        data = read_schedule_file()
+        data = read_schedule_file(import_json=True)
+        if documents.db is not None:
+            jsave("schedule.json", data)
     except Exception as e:
         await retry(lambda: message.answer(f"❌ Ошибка в schedule.json: {e}"))
         return
     SCHEDULE.clear()
     SCHEDULE.update(data)
     trigger_sync()
-    await retry(lambda: message.answer("✅ Расписание перечитано из schedule.json и синхронизировано."))
+    await retry(lambda: message.answer("✅ Расписание перечитано из schedule.json и поставлено в очередь синхронизации."))
 
 
 def _target_user_id(message: Message, command: CommandObject):

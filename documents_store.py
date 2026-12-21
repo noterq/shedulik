@@ -48,3 +48,35 @@ class Documents:
             os.replace(f.name, self.root / name)
         finally:
             Path(f.name).unlink(missing_ok=True)
+
+
+def export_documents(source, target):
+    """Export into a new directory only, leaving source and old JSON intact."""
+    from contextlib import closing
+
+    database = Path(source, "study.sqlite3")
+    if not database.is_file():
+        raise FileNotFoundError(database)
+    with closing(sqlite3.connect(database)) as db:
+        if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
+            raise ValueError("SQLite check failed")
+        rows = db.execute("SELECT name, body FROM documents").fetchall()
+        if not rows:
+            raise ValueError("Empty database")
+        directory = Path(target)
+        directory.mkdir(mode=0o700)
+        dest = Documents(directory, directory)
+        for name, body in rows:
+            if Path(name).name != name or not name.endswith(".json"):
+                raise ValueError("Invalid document name")
+            dest.save(name, json.loads(body))
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Export SQLite documents to a new JSON directory")
+    parser.add_argument("source")
+    parser.add_argument("target")
+    args = parser.parse_args()
+    export_documents(args.source, args.target)
