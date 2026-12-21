@@ -77,21 +77,12 @@ _MEMBER_CACHE: dict[int, tuple[float, bool]] = {}
 
 # ───────────────────────── файлы-хранилища ─────────────────────────
 
-def jload(name: str, default):
-    path = os.path.join(DATA_DIR, name)
-    if not os.path.exists(path):
-        path = os.path.join(APP_DIR, name)
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return default
+from documents_store import Documents
+from background import Publisher, periodic
 
-
-def jsave(name: str, data) -> None:
-    with open(os.path.join(DATA_DIR, name), "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-
+documents = Documents(DATA_DIR, APP_DIR, os.getenv("SHEDULIK_SQLITE") == "1")
+jload = documents.load
+jsave = documents.save
 
 CANCELS: dict = jload("cancellations.json", {})
 EVENTS: dict = jload("events.json", {"next_id": 1, "items": []})
@@ -335,45 +326,8 @@ def build_public_payload(for_github: bool = False) -> dict:
     return _sanitize_payload_for_github(payload) if for_github else payload
 
 
-async def sync_to_github() -> None:
-    """Дублирует обезличенные актуальные данные в data.json на GitHub."""
-    if not GH_TOKEN or not GH_REPO:
-        return
-
-    content_b64 = base64.b64encode(
-        json.dumps(build_public_payload(for_github=True), ensure_ascii=False, indent=2).encode("utf-8")
-    ).decode("ascii")
-
-    url = f"https://api.github.com/repos/{GH_REPO}/contents/data.json"
-    headers = {
-        "Authorization": f"Bearer {GH_TOKEN}",
-        "Accept": "application/vnd.github+json",
-    }
-
-    try:
-        async with aiohttp.ClientSession(headers=headers) as sess:
-            sha = None
-            async with sess.get(url) as resp:
-                if resp.status == 200:
-                    sha = (await resp.json()).get("sha")
-
-            body = {"message": "sync from bot", "content": content_b64}
-            if sha:
-                body["sha"] = sha
-
-            async with sess.put(url, json=body) as resp:
-                if resp.status not in (200, 201):
-                    logging.error("GitHub sync error %s: %s", resp.status, await resp.text())
-    except Exception:
-        logging.exception("Ошибка синхронизации с GitHub")
-
-
-def trigger_sync() -> None:
-    try:
-        asyncio.get_running_loop().create_task(sync_to_github())
-    except RuntimeError:
-        pass
-
+publisher = Publisher(GH_REPO, GH_TOKEN, lambda: build_public_payload(for_github=True))
+trigger_sync = publisher.request
 
 def save_cancels():
     jsave("cancellations.json", CANCELS)
@@ -584,18 +538,15 @@ def save_schedule_file() -> None:
     trigger_sync()
 
 
-def read_schedule_file() -> dict:
-    data_path = os.path.join(DATA_DIR, "schedule.json")
-    app_path = os.path.join(APP_DIR, "schedule.json")
-    path = data_path if os.path.exists(data_path) else app_path
-    if not os.path.exists(path):
-        raw = {k: {str(d): [list(x) for x in v] for d, v in days.items()}
-               for k, days in DEFAULT_SCHEDULE.items()}
-        with open(data_path, "w", encoding="utf-8") as f:
-            json.dump(raw, f, ensure_ascii=False, indent=1)
+def read_schedule_file(*, import_json=False) -> dict:
+    source = Documents(DATA_DIR, APP_DIR) if import_json else documents
+    raw = source.load("schedule.json", None)
+    if import_json and not isinstance(raw, dict):
+        raise ValueError("Файл отсутствует или пуст")
+    if raw is None:
+        jsave("schedule.json", DEFAULT_SCHEDULE)
         return copy.deepcopy(DEFAULT_SCHEDULE)
-    with open(path, "r", encoding="utf-8") as f:
-        raw = json.load(f)
+
     result = {}
     for key in ("even", "odd"):
         result[key] = {}
@@ -3666,14 +3617,16 @@ async def cmd_reload(message: Message):
     if not await require_admin(message):
         return
     try:
-        data = read_schedule_file()
+        data = read_schedule_file(import_json=True)
+        if documents.db is not None:
+            jsave("schedule.json", data)
     except Exception as e:
         await retry(lambda: message.answer(f"❌ Ошибка в schedule.json: {e}"))
         return
     SCHEDULE.clear()
     SCHEDULE.update(data)
     trigger_sync()
-    await retry(lambda: message.answer("✅ Расписание перечитано из schedule.json и синхронизировано."))
+    await retry(lambda: message.answer("✅ Расписание перечитано из schedule.json и поставлено в очередь синхронизации."))
 
 
 def _target_user_id(message: Message, command: CommandObject):
@@ -4800,24 +4753,20 @@ async def scheduled_announcements_tick():
         )
 
 
-async def scheduler_loop(bot: Bot):
-    while True:
-        try:
-            await morning_tick(bot)
-            await evening_tick(bot)
-            await weekly_digest_tick(bot)
-            await scheduled_announcements_tick()
-            await moodle_tick()
-        except Exception:
-            logging.exception("Ошибка планировщика")
-        await asyncio.sleep(30)
-
+def start_jobs(bot: Bot):
+    return [
+        asyncio.create_task(publisher.run()),
+        asyncio.create_task(periodic(morning_tick, bot)),
+        asyncio.create_task(periodic(evening_tick, bot)),
+        asyncio.create_task(periodic(weekly_digest_tick, bot)),
+        asyncio.create_task(periodic(scheduled_announcements_tick)),
+        asyncio.create_task(periodic(moodle_tick)),
+    ]
 
 async def main():
     global BOT_INSTANCE
     logging.basicConfig(level=logging.INFO)
     ensure_session_exams_seeded()
-    await sync_to_github()
 
     bot = Bot(TOKEN, session=AiohttpSession(timeout=60))
     BOT_INSTANCE = bot
@@ -4849,11 +4798,13 @@ async def main():
     await site.start()
     logging.info("Mini App API запущен на порту %s", API_PORT)
 
-    task = asyncio.create_task(scheduler_loop(bot))
+    jobs = start_jobs(bot)
     try:
         await dp.start_polling(bot)
     finally:
-        task.cancel()
+        for task in jobs:
+            task.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
         await runner.cleanup()
 
 
