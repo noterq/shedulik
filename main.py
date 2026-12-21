@@ -682,6 +682,32 @@ async def auth_member(request: web.Request):
     return user, uid, uname, is_adm, None
 
 
+async def api_get_group_roster(request: web.Request):
+    """Private roster: never include it in /api/data or the GitHub snapshot."""
+    _, _, _, _, error = await auth_member(request)
+    if error is not None:
+        error.headers["Cache-Control"] = "no-store"
+        return error
+    try:
+        signed = dict(urllib.parse.parse_qsl(request.headers["X-Telegram-Init-Data"]))
+        age = time.time() - int(signed["auth_date"])
+        if not 0 <= age <= 86400:
+            raise ValueError("stale init data")
+    except (KeyError, ValueError, TypeError):
+        response = web.json_response({"error": "Открой приложение в Telegram заново"}, status=401)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    path = os.path.join(DATA_DIR, "group_roster.private.json")
+    try:
+        with open(path, encoding="utf-8") as source:
+            groups = json.load(source).get("groups", [])
+    except (OSError, ValueError, AttributeError):
+        groups = []
+    response = web.json_response({"groups": groups})
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @web.middleware
 async def cors_middleware(request: web.Request, handler):
     if request.method == "OPTIONS":
@@ -4773,6 +4799,7 @@ async def main():
 
     app = web.Application(middlewares=[cors_middleware], client_max_size=MAX_UPLOAD_BYTES)
     app.router.add_get("/api/data", api_get_data)
+    app.router.add_get("/api/group_roster", api_get_group_roster)
     app.router.add_get("/api/schedule.ics", api_schedule_ics)
     app.router.add_post("/api/hw", api_post_hw)
     app.router.add_post("/api/moodle", api_post_moodle)
